@@ -213,6 +213,33 @@ body:has(.savebar) .tabbar { display: none; }
 .field.scanned input, .field.scanned .money-in { border-color: var(--gold); }
 .field.scanned .money-in input { border-color: transparent; }
 
+/* photos */
+.gallery { display: flex; gap: 10px; overflow-x: auto; padding-bottom: 10px; margin-bottom: 4px; }
+.gallery:empty { display: none; }
+.ph { position: relative; flex: none; width: 92px; cursor: zoom-in; }
+.ph img { width: 92px; height: 120px; object-fit: cover; border-radius: 12px; display: block; background: var(--card2); }
+.ph span { display: block; font-size: 11.5px; color: var(--muted); margin-top: 4px; text-align: center; }
+.ph button { position: absolute; top: 4px; right: 4px; width: 26px; height: 26px; border-radius: 50%; background: rgba(0,0,0,.65); color: #fff; font-size: 13px; }
+.viewer { position: fixed; inset: 0; z-index: 60; background: rgba(0,0,0,.94); overflow: auto; padding: calc(var(--safe-t) + 60px) 0 calc(var(--safe-b) + 20px); }
+.viewer img { width: 100%; display: block; }
+.viewer .icon-btn { position: fixed; top: calc(var(--safe-t) + 10px); right: 16px; color: #fff; background: rgba(255,255,255,.15); }
+
+/* checkout sheet comparison */
+.sheet-rows { margin-top: 8px; }
+.sr { display: grid; grid-template-columns: 24px 1fr auto; align-items: center; gap: 4px 10px; padding: 9px 0; border-top: 1px solid var(--line); }
+.sr:first-child { border-top: 0; }
+.sr .m { color: var(--muted); font-size: 12.5px; }
+.sr b { font-variant-numeric: tabular-nums; }
+.si { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-weight: 800; background: var(--card2); color: var(--muted); }
+.sr.match .si { background: var(--accent-soft); color: var(--accent); }
+.sr.diff .si { background: rgba(255,90,95,.16); color: var(--danger); }
+.sr.diff b { color: var(--danger); }
+.sr.unknown .si { color: var(--gold); }
+.sr-btns { grid-column: 2 / -1; display: flex; gap: 8px; }
+.sr-btns button { padding: 7px 14px; border-radius: 99px; background: var(--card2); font-size: 14px; font-weight: 600; }
+.sr-btns button[data-same] { color: var(--accent); }
+.sr-btns button[data-diff] { color: var(--danger); }
+
 #toast { position: fixed; left: 50%; top: calc(var(--safe-t) + 12px); transform: translate(-50%, -30px); opacity: 0; transition: .25s; z-index: 50;
   background: var(--text); color: var(--bg); padding: 10px 18px; border-radius: 99px; font-weight: 650; font-size: 15px; pointer-events: none; }
 #toast.show { opacity: 1; transform: translate(-50%, 0); }

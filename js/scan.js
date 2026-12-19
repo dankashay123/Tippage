@@ -111,3 +111,35 @@ export async function scanReceipts(files, { onProgress = () => {}, defaultFeePct
   onProgress(1, 'Done');
   return { ...res, checks: checkReceipt(res.result), text: texts.join('\n\n') };
 }
+
+/**
+ * Read a handwritten checkout sheet. Handwriting OCR is unreliable, so we run
+ * several passes and return all the text: the sheet checker only needs to
+ * *find* numbers it already expects.
+ */
+export async function scanSheet(file, { onProgress = () => {} } = {}) {
+  const passes = [
+    { psm: '11', clean: { side: 2400, T: 0.18 } },
+    { psm: '6',  clean: null },
+    { psm: '11', clean: null },
+    { psm: '6',  clean: { side: 2400, T: 0.18 } },
+  ];
+  let step = 0;
+  onProgress(0, 'Loading reader…');
+  const worker = await getWorker((m) => {
+    if (m.status === 'recognizing text') onProgress(Math.min(0.99, (step + m.progress) / passes.length), 'Reading checkout sheet…');
+  });
+  const texts = [];
+  try {
+    for (; step < passes.length; step++) {
+      const p = passes[step];
+      await worker.setParameters({ tessedit_pageseg_mode: p.psm });
+      const img = p.clean ? await cleanImage(file, p.clean) : file;
+      texts.push((await worker.recognize(img)).data.text);
+    }
+  } finally {
+    await worker.setParameters({ tessedit_pageseg_mode: '6' });
+  }
+  onProgress(1, 'Done');
+  return texts.join('\n');
+}

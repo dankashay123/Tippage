@@ -1,4 +1,5 @@
 import { CATEGORIES, BASES, compute } from './calc.js';
+import { compareSheet } from './sheet-check.js';
 import {
   loadSettings, saveSettings, loadShifts, saveShifts, uid,
   putPhoto, getPhoto, delPhoto, requestPersistence, DEFAULT_SETTINGS,
@@ -8,7 +9,11 @@ import {
 let settings = loadSettings();
 let shifts = loadShifts();
 let draft = null;          // shift being edited
-let draftPhoto = undefined; // Blob | null (removed) | undefined (unchanged)
+const pending = new Map();  // photo key → Blob, added in the open form but not saved yet
+const removed = new Set();  // photo keys to delete on save
+const PHOTO_KIND = { receipt: 'Receipt', sheet: 'Checkout sheet', other: 'Photo' };
+const shiftPhotos = (sh) => sh.photos || (sh.hasPhoto ? [{ key: sh.id, kind: 'receipt' }] : []);
+const photoBlob = (key) => pending.get(key) || getPhoto(key);
 let calMonth = null;       // 'YYYY-MM' for shifts calendar
 let calDay = null;         // selected day filter
 let insightRange = '90';
@@ -265,7 +270,7 @@ function newShift() {
     feePct: settings.feePct,
     tipOuts: (tpl?.tipOuts || settings.tipOuts).map((t) => ({ name: t.name, pct: t.pct, base: t.base })),
     wage: tpl?.wage ?? settings.wage,
-    notes: '', hasPhoto: false,
+    notes: '', photos: [], sheetText: null, sheetManual: {},
   };
 }
 
@@ -282,18 +287,21 @@ function renderEdit(id) {
   const existing = id ? shifts.find((s) => s.id === id) : null;
   if (id && !existing) return go('#/shifts');
   draft = existing ? structuredClone(existing) : newShift();
-  draftPhoto = undefined;
+  draft.photos = shiftPhotos(draft).map((p) => ({ ...p }));
+  draft.sheetManual ||= {};
+  pending.clear(); removed.clear();
   drawEdit(existing, null);
 }
 
 function scanCard(scan) {
   if (scan?.busy) {
-    return `<section class="card scan" id="scan"><h3>Scanning receipt</h3>
+    return `<section class="card scan" id="scan"><h3>${scan.busy === 'sheet' ? 'Reading checkout sheet' : 'Scanning receipt'}</h3>
       <div class="goal-bar"><div id="scan-bar" style="width:0%"></div></div>
       <div class="muted small" id="scan-lbl" style="margin-top:8px">Starting…</div></section>`;
   }
   let body = '';
   if (scan?.error) body = `<div class="scan-res bad">${esc(scan.error)}</div>`;
+  else if (scan?.sheet) body = `<div class="scan-res">Checkout sheet read. See the comparison under Tip-outs.</div>`;
   else if (scan) {
     const n = scan.filled.length;
     body = n ? `<div class="scan-res">Filled ${n} field${n === 1 ? '' : 's'} <span class="muted">(outlined in gold)</span>.
@@ -307,8 +315,11 @@ function scanCard(scan) {
       </div>` : `<div class="scan-res bad">Couldn't find any numbers. Try a flatter photo in good light that shows the whole receipt, or type them in.</div>`;
   }
   return `<section class="card scan" id="scan">
-    <label class="btn wide scan-btn">${ICON.camera} ${scan ? 'Scan again' : 'Scan receipt'}<input type="file" accept="image/*" multiple id="scan-in" hidden></label>
-    ${body || '<p class="fine center">Snap 1–2 photos of your Shift Review Summary (flat, good light) and the numbers fill in. Everything is read on your phone.</p>'}
+    <div class="two">
+      <label class="btn scan-btn">${ICON.camera} Receipt<input type="file" accept="image/*" multiple id="scan-in" hidden></label>
+      <label class="btn ghost scan-btn">${ICON.camera} Checkout sheet<input type="file" accept="image/*" id="sheet-in" hidden></label>
+    </div>
+    ${body || '<p class="fine center">Scan your Shift Review Summary (1–2 photos, flat, good light) and the numbers fill in. Then scan your handwritten checkout sheet to compare. Everything is read on your phone, and photos are saved with the shift.</p>'}
   </section>`;
 }
 
@@ -357,15 +368,19 @@ function drawEdit(existing, scan) {
         <div class="calc-line"><span>Total tip out</span><b id="o-tipout"></b></div>
       </section>
 
+      <section class="card" id="sheet-card" ${draft.sheetText == null && !draft.photos.some((p) => p.kind === 'sheet') ? 'hidden' : ''}>
+        <h3>Checkout sheet vs receipt</h3>
+        <div id="sheet-rows"></div>
+      </section>
+
       <section class="card">
         <h3>Pay &amp; notes</h3>
         ${money('wage', 'Hourly wage', draft.wage, '/hr')}
         <div class="calc-line sub"><span id="o-hours-l">Hours</span><b id="o-wages"></b></div>
         <label class="field"><span>Notes</span><textarea name="notes" rows="2" placeholder="Big party on 64, slow patio…">${esc(draft.notes)}</textarea></label>
-        <div class="field"><span>Receipt photo</span>
-          <div class="photo-row"><div id="photo-prev" class="photo-prev"></div>
-          <label class="btn ghost sm">${ICON.camera} <span id="photo-lbl">Add photo</span><input type="file" accept="image/*" id="photo-in" hidden></label>
-          <button type="button" class="btn ghost sm danger" id="photo-rm" hidden>Remove</button></div>
+        <div class="field"><span>Photos <em>saved with this shift</em></span>
+          <div class="gallery" id="gallery"></div>
+          <label class="btn ghost sm">${ICON.camera} Add photo<input type="file" accept="image/*" multiple id="photo-in" hidden></label>
         </div>
       </section>
       ${existing ? `<button type="button" class="btn danger wide" data-delete>Delete shift</button>` : ''}
@@ -379,8 +394,7 @@ function drawEdit(existing, scan) {
 
   renderTipOutRows();
   refreshCalc();
-  if (draftPhoto) showPhoto(draftPhoto);
-  else if (draftPhoto === undefined && existing?.hasPhoto) getPhoto(existing.id).then((b) => b && showPhoto(b));
+  renderGallery($('#gallery'), draft.photos, true);
   for (const name of scan?.filled || []) $(`[name="${name}"]`)?.closest('.field')?.classList.add('scanned');
 
   const f = $('#f');
@@ -415,15 +429,30 @@ function drawEdit(existing, scan) {
     if (reset) { draft.tipOuts[Number(reset.dataset.reset)].override = null; renderTipOutRows(); refreshCalc(); return; }
     if (e.target.closest('[data-cancel]')) return history.length > 1 ? history.back() : go('#/home');
     if (e.target.closest('[data-delete]')) return deleteShift(draft.id);
-    if (e.target.closest('#photo-rm')) { draftPhoto = null; $('#photo-prev').innerHTML = ''; $('#photo-rm').hidden = true; $('#photo-lbl').textContent = 'Add photo'; }
+    const rm = e.target.closest('[data-rmphoto]');
+    if (rm) { removePhoto(rm.dataset.rmphoto); renderGallery($('#gallery'), draft.photos, true); refreshSheet(); return; }
+    const vw = e.target.closest('[data-view]');
+    if (vw) return openViewer(vw.dataset.view);
+    const same = e.target.closest('[data-same]');
+    if (same) { draft.sheetManual[same.dataset.same] = { same: true }; return refreshSheet(); }
+    const diff = e.target.closest('[data-diff]');
+    if (diff) {
+      const k = diff.dataset.diff;
+      const line = compareSheet(compute(draft), draft.sheetText, draft.sheetManual).find((l) => l.key === k);
+      const v = prompt(`What does your sheet say for ${line.label}?`, line.written != null ? plain(line.written) : '');
+      if (v != null && v.trim() !== '') draft.sheetManual[k] = { written: toCents(v) };
+      return refreshSheet();
+    }
+    const undo = e.target.closest('[data-undo]');
+    if (undo) { delete draft.sheetManual[undo.dataset.undo]; return refreshSheet(); }
   };
   $('.savebar [data-save]').onclick = save;
   $('#photo-in').onchange = async (e) => {
-    const file = e.target.files[0]; if (!file) return;
-    draftPhoto = await shrinkImage(file);
-    showPhoto(draftPhoto);
+    for (const file of e.target.files) addPhoto(await shrinkImage(file), 'other');
+    renderGallery($('#gallery'), draft.photos, true);
   };
   $('#scan-in').onchange = (e) => runScan(existing, [...e.target.files]);
+  $('#sheet-in').onchange = (e) => runSheetScan(existing, e.target.files[0]);
 }
 
 async function runScan(existing, files) {
@@ -451,7 +480,9 @@ async function runScan(existing, files) {
     setF('autoGrat', v.autoGrat);
     if (v.cashTips) setF('cashTips', v.cashTips);
     if (v.feePct != null && v.feePct > 0 && v.feePct <= 10) setF('feePct', v.feePct);
-    if ((draftPhoto === undefined && !existing?.hasPhoto) || draftPhoto === null) draftPhoto = await shrinkImage(files[0]);
+    // Keep the photos with the shift; a re-scan replaces the earlier receipt photos.
+    for (const p of draft.photos.filter((x) => x.kind === 'receipt')) removePhoto(p.key);
+    for (const file of files) addPhoto(await shrinkImage(file), 'receipt');
     drawEdit(existing, { filled, checks: r.checks, derived: v.derived, verified: r.verified });
   } catch (err) {
     console.error(err);
@@ -459,10 +490,90 @@ async function runScan(existing, files) {
   }
 }
 
-function showPhoto(blob) {
-  const url = URL.createObjectURL(blob);
-  $('#photo-prev').innerHTML = `<img src="${url}" alt="Receipt">`;
-  $('#photo-rm').hidden = false; $('#photo-lbl').textContent = 'Replace';
+async function runSheetScan(existing, file) {
+  if (!file) return;
+  $('#scan').outerHTML = scanCard({ busy: 'sheet' });
+  try {
+    const mod = await import('./scan.js');
+    const blob = await shrinkImage(file);
+    draft.sheetText = await mod.scanSheet(file, {
+      onProgress: (f, label) => {
+        const bar = $('#scan-bar'), lbl = $('#scan-lbl');
+        if (bar) bar.style.width = Math.round(f * 100) + '%';
+        if (lbl) lbl.textContent = label;
+      },
+    });
+    draft.sheetManual = {};
+    for (const p of draft.photos.filter((x) => x.kind === 'sheet')) removePhoto(p.key);
+    addPhoto(blob, 'sheet');
+    drawEdit(existing, { sheet: true });
+    $('#sheet-card').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } catch (err) {
+    console.error(err);
+    drawEdit(existing, { error: 'Reading the sheet failed: ' + (err.message || err) });
+  }
+}
+
+function addPhoto(blob, kind) {
+  const key = uid();
+  pending.set(key, blob);
+  draft.photos.push({ key, kind, size: blob.size });
+}
+function removePhoto(key) {
+  if (pending.has(key)) pending.delete(key); else removed.add(key);
+  draft.photos = draft.photos.filter((p) => p.key !== key);
+}
+
+function renderGallery(el, photos, editable) {
+  if (!el) return;
+  el.innerHTML = photos.map((p) => `<div class="ph" data-view="${p.key}">
+    <img data-key="${p.key}" alt="${PHOTO_KIND[p.kind] || 'Photo'}"><span>${PHOTO_KIND[p.kind] || 'Photo'}</span>
+    ${editable ? `<button type="button" data-rmphoto="${p.key}" aria-label="Remove photo">✕</button>` : ''}</div>`).join('');
+  el.querySelectorAll('img[data-key]').forEach(async (img) => {
+    try { const b = await photoBlob(img.dataset.key); if (b) img.src = URL.createObjectURL(b); } catch {}
+  });
+}
+
+async function openViewer(key) {
+  const b = await photoBlob(key);
+  if (!b) return;
+  const url = URL.createObjectURL(b);
+  const v = document.createElement('div');
+  v.className = 'viewer';
+  v.innerHTML = `<button class="icon-btn" aria-label="Close">${ICON.x}</button><img src="${url}" alt="Photo">`;
+  v.onclick = (e) => { if (e.target.tagName !== 'IMG') { v.remove(); URL.revokeObjectURL(url); } };
+  document.body.appendChild(v);
+}
+
+function sheetRowsHTML(sh, editable) {
+  const lines = compareSheet(compute(sh), sh.sheetText, sh.sheetManual || {});
+  const n = { match: 0, diff: 0, unknown: 0 };
+  lines.forEach((l) => n[l.status]++);
+  const summary = n.diff ? `<div class="chk bad">${n.diff} line${n.diff > 1 ? 's' : ''} different from the receipt</div>`
+    : n.unknown ? `<div class="chk warn">${n.match} of ${lines.length} confirmed. Check the rest against your sheet photo</div>`
+    : `<div class="chk ok">✓ Every line matches the receipt</div>`;
+  const sheetPhoto = (sh.photos || []).find((p) => p.kind === 'sheet');
+  return `${summary}
+    ${sheetPhoto ? `<button type="button" class="link small" data-view="${sheetPhoto.key}">View sheet photo</button>` : ''}
+    <div class="sheet-rows">${lines.map((l) => `
+      <div class="sr ${l.status}">
+        <span class="si">${l.status === 'match' ? '✓' : l.status === 'diff' ? '✗' : '?'}</span>
+        <div class="grow"><div>${esc(l.label)}</div>
+          <div class="m">${l.status === 'match' ? (l.by === 'scan' ? 'found on sheet' : 'you confirmed') :
+            l.status === 'diff' ? `sheet says ${usd(l.written)}, off by ${usd(Math.abs(l.written - l.cents))}` : 'couldn’t read'}</div></div>
+        <b>${usd(l.cents)}</b>
+        ${editable ? (l.status === 'unknown'
+          ? `<div class="sr-btns"><button type="button" data-same="${esc(l.key)}">Same</button><button type="button" data-diff="${esc(l.key)}">Different</button></div>`
+          : l.by === 'you' ? `<div class="sr-btns"><button type="button" data-undo="${esc(l.key)}">Undo</button></div>` : '') : ''}
+      </div>`).join('')}</div>`;
+}
+
+function refreshSheet() {
+  const card = $('#sheet-card');
+  if (!card) return;
+  const show = draft.sheetText != null || draft.photos.some((p) => p.kind === 'sheet');
+  card.hidden = !show;
+  if (show) $('#sheet-rows').innerHTML = sheetRowsHTML(draft, true);
 }
 
 function renderTipOutRows() {
@@ -491,6 +602,7 @@ function refreshCalc() {
     set(`o-tobase-${i}`, usd(r[t.base] || 0));
     const inp = $(`[name="to.${i}"]`); if (inp) inp.placeholder = plain(t.auto);
   });
+  refreshSheet();
 }
 
 async function save() {
@@ -500,9 +612,11 @@ async function save() {
   if (isNew) { draft.id = uid(); draft.created = Date.now(); }
   draft.updated = Date.now();
   try {
-    if (draftPhoto) { await putPhoto(draft.id, draftPhoto); draft.hasPhoto = true; }
-    else if (draftPhoto === null) { await delPhoto(draft.id); draft.hasPhoto = false; }
-  } catch (err) { toast('Photo could not be saved'); }
+    for (const p of draft.photos) if (pending.has(p.key)) await putPhoto(p.key, pending.get(p.key));
+    for (const k of removed) await delPhoto(k);
+    pending.clear(); removed.clear();
+  } catch (err) { toast('A photo could not be saved'); }
+  delete draft.hasPhoto;
   shifts = isNew ? [...shifts, draft] : shifts.map((s) => (s.id === draft.id ? draft : s));
   saveShifts(shifts);
   requestPersistence();
@@ -512,9 +626,10 @@ async function save() {
 
 async function deleteShift(id) {
   if (!confirm('Delete this shift? This can’t be undone.')) return;
+  const sh = shifts.find((s) => s.id === id);
   shifts = shifts.filter((s) => s.id !== id);
   saveShifts(shifts);
-  try { await delPhoto(id); } catch {}
+  for (const p of sh ? shiftPhotos(sh) : []) { try { await delPhoto(p.key); } catch {} }
   toast('Shift deleted');
   location.replace('#/shifts');
 }
@@ -603,15 +718,19 @@ function renderDetail(id) {
       ])}
     </section>
     ${sh.notes ? `<section class="card"><h3>Notes</h3><p class="notes">${esc(sh.notes)}</p></section>` : ''}
-    ${sh.hasPhoto ? `<section class="card"><h3>Receipt</h3><div id="photo" class="photo-full"></div></section>` : ''}
+    ${sh.sheetText != null || shiftPhotos(sh).some((p) => p.kind === 'sheet') ? `<section class="card"><h3>Checkout sheet vs receipt</h3>${sheetRowsHTML({ ...sh, photos: shiftPhotos(sh) }, false)}</section>` : ''}
+    ${shiftPhotos(sh).length ? `<section class="card"><h3>Photos</h3><div class="gallery" id="gallery"></div></section>` : ''}
     <div class="two">
       <button class="btn ghost" data-dup>Duplicate</button>
       <a class="btn ghost" href="#/edit/${sh.id}">Edit</a>
     </div>
   `;
-  if (sh.hasPhoto) getPhoto(sh.id).then((b) => { if (b) $('#photo').innerHTML = `<img src="${URL.createObjectURL(b)}" alt="Receipt photo">`; });
+  pending.clear();
+  renderGallery($('#gallery'), shiftPhotos(sh), false);
 
   view.onclick = async (e) => {
+    const vw = e.target.closest('[data-view]');
+    if (vw) return openViewer(vw.dataset.view);
     if (e.target.closest('[data-copy]')) {
       const txt = `${fmtDate(sh.date)}\n` + sheet.map(([k, v]) => `${k}: ${v === 'X' ? 'X' : '$' + v}`).join('\n');
       try { await navigator.clipboard.writeText(txt); toast('Copied'); } catch { toast('Copy not available'); }
@@ -726,8 +845,9 @@ function renderSettings() {
       <label class="btn ghost sm wide">Restore from backup<input type="file" accept="application/json,.json" id="restore" hidden></label>
       <button class="btn danger sm wide" data-wipe>Erase all data</button>
     </section>
-    <p class="fine center">Tippage · ${shifts.length} shifts stored</p>
+    <p class="fine center" id="storage">Tippage · ${shifts.length} shifts stored</p>
   `;
+  storageLine();
 
   const sf = $('#sf');
   const commit = () => {
@@ -762,7 +882,7 @@ function renderSettings() {
     if (e.target.closest('[data-backup]')) exportJSON();
     if (e.target.closest('[data-wipe]')) {
       if (confirm('Erase ALL shifts and settings? Back up first!') && confirm('Really erase everything?')) {
-        for (const s of shifts) if (s.hasPhoto) { try { await delPhoto(s.id); } catch {} }
+        for (const s of shifts) for (const p of shiftPhotos(s)) { try { await delPhoto(p.key); } catch {} }
         localStorage.clear(); settings = loadSettings(); shifts = []; toast('Erased'); go('#/home');
       }
     }
@@ -774,12 +894,23 @@ function renderSettings() {
       if (!Array.isArray(data.shifts)) throw new Error('bad');
       if (!confirm(`Restore ${data.shifts.length} shifts? Shifts with matching IDs will be replaced.`)) return;
       const map = new Map(shifts.map((s) => [s.id, s]));
-      for (const s of data.shifts) map.set(s.id, { ...s, hasPhoto: false });
+      for (const s of data.shifts) map.set(s.id, { ...s, hasPhoto: false, photos: [] });
       shifts = [...map.values()]; saveShifts(shifts);
       if (data.settings) { settings = { ...DEFAULT_SETTINGS, ...data.settings }; saveSettings(settings); }
       toast('Restored'); renderSettings();
     } catch { toast('That file isn’t a Tippage backup'); }
   };
+}
+
+async function storageLine() {
+  const photos = shifts.flatMap(shiftPhotos);
+  const known = photos.reduce((a, p) => a + (p.size || 300000), 0);
+  let line = `Tippage · ${shifts.length} shifts · ${photos.length} photos (~${(known / 1e6).toFixed(1)} MB)`;
+  try {
+    const est = await navigator.storage?.estimate?.();
+    if (est?.usage) line += ` · ${(est.usage / 1e6).toFixed(0)} MB used in total`;
+  } catch {}
+  const el = $('#storage'); if (el) el.textContent = line;
 }
 
 function ruleRow(t, i) {
