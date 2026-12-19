@@ -47,6 +47,13 @@ const cents = (v) => Math.round(v * 100);
 // Order matters: the first rule that matches a line wins.
 const RULES = [
   ['skip', /\by\W?t\W?d\b|year.?to.?date|^\W*(rate|hours|current|description|earnings|deductions|taxes)\W*$|\bpsl\b|accrued|balance|available|\b[fs]wt\b|\bex:/],
+  // individual deductions (current amount)
+  ['d.ss', /soc\W*sec|social\s*sec|oasdi/],
+  ['d.mc', /\bm\w?\s*care\b|medicare/],
+  ['d.fed', /\bfed\w*\s*(inc\w*\s*)?(tax|w\W?h|with)|federal\s*income|\bfit\b/],
+  ['d.li', /\bl\s*&\s*i\b|\blli\b|\bl\s*and\s*i\b|labor\s*(&|and)\s*ind/],
+  ['d.pfml', /pfml|paid\s*family|\bfmli\b/],
+  ['d.cares', /cares|\bltc\b|long.?term\s*care/],
   ['cashTips', /cash\s*tips?|declared|tips?\s*(reported|declared)|reported\s*tips|tips?\s*cash/],
   ['grat', /gratuit|serv\w*\s*(charge|chg|fee)|servfee|^\W*serv[^e\s]\w*$|auto.?grat|\bsvc\b/],
   ['cardTips', /\b[co0]c\s*t[il1]ps?\b|(credit|card|cc|charged?|non.?cash|paid|payroll|tip\s*share|pooled?)\s*tips?|^\W*tips?\b|tips?\s*(paid|owed|credit|payout)/],
@@ -128,6 +135,7 @@ export function parsePaystub(text) {
     regHours: 0, regPay: 0, rate: 0, otHours: 0, otPay: 0,
     cardTips: 0, cashTips: 0, grat: 0, otherPay: 0,
     gross: 0, taxes: 0, net: 0,
+    ded: {}, // ss, mc, fed, li, cares, pfml
   };
   const found = new Set();
   const warnings = [];
@@ -196,6 +204,11 @@ export function parsePaystub(text) {
       if (!label) return;
       let k = classify(label);
       if (k === 'skip') return;
+      if (k && k.startsWith('d.')) {
+        const m = nums.find((n) => n.dec);
+        if (m && stub.ded[k.slice(2)] == null) stub.ded[k.slice(2)] = Math.abs(cents(m.v));
+        return;
+      }
       if (!k) {
         // A job title with its own rate: "BARTEND 17.13  5.75  98.50"
         const e = nums.length >= 3 ? earningOf(nums) : null;
@@ -268,7 +281,7 @@ export function sameStub(a, b) {
 }
 
 /** Overtime-aware wages: hours past 40 in a week are paid at 1.5×. */
-function wagesWithOT(items, weekStartOf) {
+export function wagesWithOT(items, weekStartOf) {
   const weeks = {};
   for (const it of items) (weeks[weekStartOf(it.date)] ||= []).push(it);
   let total = 0, ot = 0;

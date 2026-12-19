@@ -15,6 +15,9 @@ export const DEFAULT_SETTINGS = {
   sections: ['North', 'South', 'Patio', 'Bar'],
   shiftTypes: ['Lunch', 'Dinner', 'Double'],
   tipOuts: DEFAULT_TIP_OUTS,
+  filing: 'single',    // W-4 filing status, for the paycheck estimate
+  extraFed: 0,         // cents of extra federal withholding per check (W-4 step 4c)
+  waDeductions: true,  // Washington PFML, WA Cares, L&I
 };
 
 export function loadSettings() {

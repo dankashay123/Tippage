@@ -16,6 +16,7 @@ A personal tip and pay tracker for restaurant shifts. It installs on an iPhone f
 - **Paychecks:** import paystubs as PDFs, screenshots or photos, or as one zip holding all of them. Amounts are read on the phone (pdf.js and fflate in `vendor/`). If one PDF holds several paystubs, each page becomes its own paycheck. Every paycheck can be reviewed and edited before it's added, duplicates are skipped, and the original file is kept.
 - **Paycheck check:** each paycheck is compared with the shifts logged in its pay period: hours, hourly pay (with overtime past 40 hours a week), and card tips + gratuity after tip-outs. Differences over $1 are flagged, and so are hours on the paystub that you haven't logged.
 - **Buyouts:** tick "Buyout today?" on a shift. Your share of a buyout only shows up on the paycheck, so the shift stays flagged until you import that paystub. Its Other earnings are then split across that week's buyout shifts by hours worked, and the day's totals update. You can also type the amount yourself.
+- **Paycheck estimate:** for every pay week, Tippage works out what the paycheck should be from your logged shifts: hourly pay, CC tips, service fee and buyouts, minus Social Security, Medicare, federal withholding (2026 IRS tables, your W-4 filing status), L&I, WA Cares and WA PFML. Home shows the next payday. When the paystub comes in, the estimate and the paystub are shown line by line, and every paystub's deductions are checked against the rates.
 - **Notes and duplicate shift.**
 - **Data:** CSV export, JSON backup and restore.
 

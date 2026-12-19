@@ -4,7 +4,8 @@ import {
   putPhoto, getPhoto, delPhoto, requestPersistence, DEFAULT_SETTINGS,
   loadStubs, saveStubs,
 } from './store.js';
-import { compareStub, sameStub } from './paystub-parse.js';
+import { compareStub, sameStub, wagesWithOT } from './paystub-parse.js';
+import { estimatePaycheck, earningsFromShifts } from './payroll.js';
 
 // ---------- state ----------
 let settings = loadSettings();
@@ -95,7 +96,7 @@ function render() {
   if (currentRoute) scrollMem[currentRoute] = window.scrollY;
   if (currentRoute === 'add' && route !== 'add' && dirty) stashDraft(); // leaving mid-entry: keep it
   currentRoute = route;
-  const tabOf = { paychecks: 'shifts', stub: 'shifts', stubedit: 'shifts', import: 'shifts', shift: 'shifts', edit: 'shifts' }[route] || route;
+  const tabOf = { paycheck: 'shifts', paychecks: 'shifts', stub: 'shifts', stubedit: 'shifts', import: 'shifts', shift: 'shifts', edit: 'shifts' }[route] || route;
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.route === tabOf));
   if (!settings.onboarded && !shifts.length && route === 'home') return renderWelcome();
   renderRoute(route, id);
@@ -114,6 +115,7 @@ function renderRoute(route, id) {
     case 'settings': return renderSettings();
     case 'import': return renderImport();
     case 'paychecks': shiftsTab = 'pay'; return renderShifts();
+    case 'paycheck': return renderPayEstimate(id);
     case 'stub': return renderStub(id);
     case 'stubedit': return renderStubEdit(id);
     default: return renderHome();
@@ -234,6 +236,7 @@ function renderHome() {
     </section>
 
     ${ctaCard()}
+    ${nextPayCard()}
     ${paycheckCard()}
     ${buyoutCard()}
     <div class="grid3">
@@ -933,6 +936,16 @@ function renderSettings() {
       </section>
 
       <section class="card">
+        <h3>Paycheck estimate <em>from your W-4</em></h3>
+        <div class="two">
+          <label class="field"><span>Filing status</span><select name="filing">${[['single', 'Single'], ['married', 'Married jointly'], ['hoh', 'Head of household']].map(([v, l]) => `<option value="${v}" ${v === (st.filing || 'single') ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+          ${money('extraFed', 'Extra federal tax', st.extraFed, 'per check')}
+        </div>
+        <label class="switch-row"><div class="grow"><b>Washington deductions</b><span>PFML, WA Cares and L&amp;I, as on your paystub</span></div>
+          <span class="tog"><input type="checkbox" name="waDeductions" ${st.waDeductions !== false ? 'checked' : ''}><span></span></span></label>
+      </section>
+
+      <section class="card">
         <h3>Lists</h3>
         <label class="field"><span>Sections <em>comma separated</em></span><input name="sections" value="${esc(st.sections.join(', '))}"></label>
         <label class="field"><span>Shift types</span><input name="shiftTypes" value="${esc(st.shiftTypes.join(', '))}"></label>
@@ -967,6 +980,9 @@ function renderSettings() {
       defaultEnd: fd.get('defaultEnd') || DEFAULT_SETTINGS.defaultEnd,
       sections: fd.get('sections').split(',').map((x) => x.trim()).filter(Boolean),
       shiftTypes: fd.get('shiftTypes').split(',').map((x) => x.trim()).filter(Boolean),
+      filing: fd.get('filing') || 'single',
+      extraFed: toCents(fd.get('extraFed')),
+      waDeductions: fd.get('waDeductions') === 'on',
       tipOuts: [...sf.querySelectorAll('.rule')].map((r) => ({
         name: r.querySelector('[data-k=name]').value.trim() || 'Tip-out',
         pct: parseFloat(r.querySelector('[data-k=pct]').value) || 0,
@@ -1166,6 +1182,7 @@ const ICON = {
   x: '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>',
   edit: '<svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
   share: '<svg viewBox="0 0 24 24"><path d="M12 3v12M8 7l4-4 4 4"/><path d="M5 11v8a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-8"/></svg>',
+  wallet: '<svg viewBox="0 0 24 24"><path d="M20 7V5a2 2 0 0 0-2-2H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H5a2 2 0 0 1-2-2V5"/><path d="M17 14h.01"/></svg>',
   camera: '<svg viewBox="0 0 24 24"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>',
 };
 
@@ -1219,6 +1236,16 @@ function renderPaychecks() {
     ${header('Paychecks', stubs.length ? `${stubs.length} paystub${stubs.length === 1 ? '' : 's'}` : 'Your paystubs',
       `<label class="icon-btn" aria-label="Import paystubs">${ICON.plus}${stubInput}</label>`)}
     ${segTabs('pay')}
+    ${(() => {
+      const up = upcomingWeeks(4);
+      return up.length ? `<section class="card">
+        <div class="card-h"><h2>Coming up</h2><span class="muted">estimated</span></div>
+        <div class="list">${up.map((w) => `<a class="row" href="#/paycheck/${w.ws}">
+          <div class="date-chip"><span>${MONTHS[parseD(w.payDate).getMonth()]}</span><b>${parseD(w.payDate).getDate()}</b></div>
+          <div class="grow"><div class="t">${fmtShort(w.ws)} – ${fmtShort(w.we)}${w.we >= today() ? ' <span class="badge warn">in progress</span>' : w.payDate < today() ? ' <span class="badge">add paystub</span>' : ''}</div><div class="m">${nShifts(w.list.length)} · ${hrs(w.earn.hours)} · ${usd(w.est.gross)} gross</div></div>
+          <div class="right"><div class="t money">≈ ${usd(w.est.net)}</div><div class="m">net</div></div></a>`).join('')}</div>
+      </section>` : '';
+    })()}
     ${list.length ? `
       <section class="hero card">
         <div class="hero-l">${yr} take-home from paychecks</div>
@@ -1452,6 +1479,8 @@ function renderStub(id) {
       ${c.status === 'ok' ? '<p class="fine">Hours, pay and tips line up with your receipts (within $1).</p>' : ''}
     </section>` : `<section class="card"><h3>Check against your shifts</h3><p class="fine">${c.status === 'noperiod' ? 'Add the pay period (Edit) to compare this paycheck with your shifts.' : 'No shifts logged in this pay period, so there’s nothing to compare. It’s saved as a record.'}</p></section>`}
 
+    ${deductionsCheck(st)}
+    ${st.start && st.end && inPeriod.length && (parseD(st.end) - parseD(st.start)) / 864e5 <= 7 ? `<a class="btn ghost wide" href="#/paycheck/${weekStartOf(st.start)}">Estimate from your shifts vs. this paystub</a>` : ''}
     <section class="card">
       <h3>Earnings</h3>
       ${kv([
@@ -1613,6 +1642,125 @@ function paycheckCard() {
     <div class="cta-i">${c.status === 'ok' ? '✓' : '!'}</div>
     <div class="grow"><b>Paycheck ${st.payDate ? fmtShort(st.payDate) : ''}: ${label.replace('✓ ', '')}</b><span>${sub}</span></div>
     <span class="chev">›</span></a>`;
+}
+
+
+// ---------- PAYCHECK ESTIMATE ----------
+const payOpts = () => ({ filing: settings.filing || 'single', extraFed: settings.extraFed || 0, wa: settings.waDeductions !== false });
+/** Days from period end to payday, learned from the paystubs (default: Tuesday 9 days later). */
+function payLag() {
+  const st = sortedStubs().find((s) => s.payDate && s.end);
+  return st ? Math.round((parseD(st.payDate) - parseD(st.end)) / 864e5) : 9;
+}
+const stubForWeek = (ws) => stubs.find((s) => s.start && s.end && s.start <= ws && s.end >= ws && s.end <= addDays(ws, 13));
+function weekEstimate(ws) {
+  const we = addDays(ws, 6);
+  const list = shifts.filter((s) => s.date >= ws && s.date <= we);
+  const facts = list.map((s) => {
+    const r = compute(s);
+    return { date: s.date, hours: r.hours, wage: s.wage || 0, cardTips: r.cardTips, tipOutTotal: r.tipOutTotal, autoGrat: r.autoGrat, feePct: s.feePct, buyout: r.buyout, buyoutPending: r.buyoutPending };
+  });
+  const earn = earningsFromShifts(facts, { wagesWithOT, weekStartOf });
+  return { ws, we, list, earn, est: estimatePaycheck(earn, payOpts()), payDate: addDays(we, payLag()), stub: stubForWeek(ws) };
+}
+/** Weeks with shifts but no paystub yet, newest first (current week included). */
+function upcomingWeeks(max = 4) {
+  const cur = weekStartOf(today());
+  const out = [];
+  for (let i = 0; i < 6 && out.length < max; i++) {
+    const ws = addDays(cur, -7 * i);
+    const w = weekEstimate(ws);
+    if (w.list.length && !w.stub) out.push(w);
+  }
+  return out;
+}
+
+function nextPayCard() {
+  const weeks = upcomingWeeks(3);
+  if (!weeks.length) return '';
+  const ahead = weeks.filter((w) => w.payDate >= today());
+  if (!ahead.length) return '';
+  const w = ahead[ahead.length - 1]; // the next payday
+  const soFar = w.we >= today();
+  return `<a class="card cta pay-next" href="#/paycheck/${w.ws}">
+    <div class="cta-i">${ICON.wallet}</div>
+    <div class="grow"><b>${soFar ? 'This week’s paycheck so far' : 'Next paycheck'} ≈ ${usd(w.est.net)}</b>
+      <span>${fmtShort(w.ws)} – ${fmtShort(w.we)} · paid ${fmtDate(w.payDate)}${w.earn.pendingBuyouts ? ' · + buyout' : ''}</span></div>
+    <span class="chev">›</span></a>`;
+}
+
+function renderPayEstimate(ws) {
+  if (!/^\d{4}-\d\d-\d\d$/.test(ws || '')) ws = weekStartOf(today());
+  const w = weekEstimate(ws);
+  const { earn, est } = w;
+  const kv = (rows) => rows.filter(Boolean).map(([k, v, cls = '']) => `<div class="kv ${cls}"><span>${k}</span><b>${v}</b></div>`).join('');
+  const soFar = w.we >= today();
+  const st = w.stub;
+  const actual = st ? { ss: st.ded?.ss, mc: st.ded?.mc, fed: st.ded?.fed, li: st.ded?.li, cares: st.ded?.cares, pfml: st.ded?.pfml } : null;
+  const diffCell = (mine, theirs) => {
+    if (theirs == null) return '<span class="muted">—</span>';
+    const d = theirs - mine;
+    return Math.abs(d) <= 2 ? '<span class="ok">✓</span>' : `<span class="bad">${d > 0 ? '+' : '−'}${usd(Math.abs(d))}</span>`;
+  };
+  view.innerHTML = `
+    ${header(`Paycheck for ${fmtShort(w.ws)} – ${fmtShort(w.we)}`, `${st ? 'Paid' : 'Payday'} ${fmtDate(st?.payDate || w.payDate)}${st ? '' : ' (estimated)'}`)}
+    <section class="hero card">
+      <div class="hero-l">${st ? 'Estimated vs. actual' : soFar ? 'Estimated net so far' : 'Estimated net pay'}</div>
+      <div class="hero-v money" data-count="${est.net}">${usd(est.net)}</div>
+      <div class="hero-s">${usd(est.gross)} gross − ${usd(est.totalDed)} deductions · ${nShifts(w.list.length)} · ${hrs(earn.hours)}</div>
+      ${st ? `<div class="pill ${Math.abs(st.net - est.net) <= 100 ? 'up' : 'down'}">Paystub: ${usd(st.net)}${Math.abs(st.net - est.net) <= 100 ? ' ✓' : ` (${st.net > est.net ? '+' : '−'}${usd(Math.abs(st.net - est.net))})`}</div>` : ''}
+    </section>
+    ${earn.pendingBuyouts ? `<p class="banner">Buyout pay isn’t included yet. It’ll be on this paycheck as Other earnings, split by hours.</p>` : ''}
+    ${!w.list.length ? '<section class="card"><p class="fine">No shifts logged this week.</p></section>' : ''}
+
+    ${st ? `<section class="card">
+      <div class="card-h"><h2>Estimate vs. paystub</h2><a class="link" href="#/stub/${st.id}">Open paystub</a></div>
+      <div class="tbl cmp">
+        <div class="tr th"><span></span><span>Estimate</span><span>Paystub</span><span>Diff</span></div>
+        <div class="tr"><span>Gross</span><span>${usd(est.gross)}</span><span>${usd(st.gross)}</span>${diffCell(est.gross, st.gross)}</div>
+        ${est.lines.map((l) => `<div class="tr"><span>${l.label}</span><span>${usd(l.amount)}</span><span>${actual[l.key] != null ? usd(actual[l.key]) : '—'}</span>${diffCell(l.amount, actual[l.key])}</div>`).join('')}
+        <div class="tr"><span>Net pay</span><span>${usd(est.net)}</span><span>${usd(st.net)}</span>${diffCell(est.net, st.net)}</div>
+      </div>
+      <p class="fine">A different gross means the shifts you logged don’t match what payroll paid. Open the paystub to see which line.</p>
+    </section>` : ''}
+
+    <section class="card">
+      <h3>Earnings <em>from your shifts</em></h3>
+      ${kv([
+        [`Hourly <em>${hrs(earn.hours)}</em>`, usd(earn.wages)],
+        ['CC tips <em>card tips you kept</em>', usd(earn.ccTips)],
+        earn.servfee ? ['Service fee <em>auto grat</em>', usd(earn.servfee)] : null,
+        earn.other ? ['Other earnings <em>buyout</em>', usd(earn.other)] : null,
+        ['Gross pay', usd(est.gross), 'strong'],
+      ])}
+    </section>
+    <section class="card">
+      <h3>Deductions</h3>
+      ${kv([...est.lines.map((l) => [`${l.label} <em>${l.rate}</em>`, '−' + usd(l.amount)]), ['Net pay', usd(est.net), 'total']])}
+      <p class="fine">Washington payroll rules and 2026 IRS withholding for ${({ single: 'Single', married: 'Married filing jointly', hoh: 'Head of household' })[settings.filing || 'single']}. Matches your past paystubs within a few cents. Cash tips aren’t on the paycheck. Change your W-4 details in Me.</p>
+    </section>
+    ${w.list.length ? `<section class="card"><h3>Shifts</h3><div class="list">${w.list.sort((a, b) => a.date.localeCompare(b.date)).map(shiftRow).join('')}</div></section>` : ''}
+    <div class="two">
+      <a class="btn ghost" href="#/paycheck/${addDays(ws, -7)}">‹ Week before</a>
+      ${addDays(ws, 7) <= today() ? `<a class="btn ghost" href="#/paycheck/${addDays(ws, 7)}">Week after ›</a>` : '<span></span>'}
+    </div>`;
+  view.onclick = null;
+}
+
+/** Paystub detail: are the deductions what the rules say, given the stub's own earnings? */
+function deductionsCheck(st) {
+  if (!st.ded || Object.keys(st.ded).length < 3) return '';
+  const est = estimatePaycheck({ wages: st.regPay + st.otPay, hours: st.regHours + st.otHours, ccTips: st.cardTips, servfee: st.grat, other: st.otherPay + st.cashTips }, payOpts());
+  const rows = est.lines.filter((l) => st.ded[l.key] != null).map((l) => ({ ...l, actual: st.ded[l.key], ok: Math.abs(st.ded[l.key] - l.amount) <= 2 }));
+  const off = rows.filter((r) => !r.ok);
+  return `<section class="card">
+    <div class="card-h"><h2>Deductions check</h2><span class="badge ${off.length ? 'bad' : 'ok'}">${off.length ? `${off.length} off` : '✓ All correct'}</span></div>
+    <div class="tbl cmp">
+      <div class="tr th"><span></span><span>Should be</span><span>Paystub</span><span>Diff</span></div>
+      ${rows.map((r) => `<div class="tr"><span>${r.label}</span><span>${usd(r.amount)}</span><span>${usd(r.actual)}</span><span class="${r.ok ? 'ok' : 'bad'}">${r.ok ? '✓' : (r.actual > r.amount ? '+' : '−') + usd(Math.abs(r.actual - r.amount))}</span></div>`).join('')}
+    </div>
+    <p class="fine">${off.length ? 'Some deductions don’t match the usual rates. Rates change each January, and a W-4 change shows up in federal tax. Check your W-4 details in Me, or ask payroll.' : 'Each deduction matches Washington rates and IRS withholding for this gross pay.'}</p>
+  </section>`;
 }
 
 // ---------- boot ----------
