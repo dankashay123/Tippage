@@ -299,6 +299,9 @@ function scanCard(scan) {
     body = n ? `<div class="scan-res">Filled ${n} field${n === 1 ? '' : 's'} <span class="muted">(outlined in gold)</span>.
       ${scan.checks.map((c) => `<div class="chk ${c.ok ? 'ok' : 'bad'}">${c.ok ? '✓' : '!'} ${c.label}${c.ok ? '' : `: got ${usd(c.got)}, receipt says ${usd(c.expected)}. Check these`}</div>`).join('')}
       ${scan.derived ? `<div class="chk warn">! ${esc(CATEGORIES.find((c) => c.key === scan.derived)?.label)} couldn't be read, so it was worked out from the total</div>` : ''}
+      ${scan.filled.includes('nonCashTips') && !scan.verified?.tips ? `<div class="chk bad">! Couldn’t double-check tips. Compare Non-cash tips and Auto grat with your receipt</div>` : ''}
+      ${scan.verified?.tipsVia === 'amount' ? '<div class="chk ok">✓ Tips add up to the receipt’s total amount</div>' : ''}
+      ${Object.keys(draft.sales).length && !scan.verified?.sales ? `<div class="chk bad">! Couldn’t double-check sales. Compare with your receipt</div>` : ''}
       ${!scan.filled.includes('nonCashTips') ? '<div class="chk warn">! Tips weren’t found. Add a photo of the “Tips &amp; Fees Earned” part</div>' : ''}
       ${!scan.checks.length ? '<div class="chk warn">! No totals found to double-check against. Compare with your receipt</div>' : ''}
       </div>` : `<div class="scan-res bad">Couldn't find any numbers. Try a flatter photo in good light that shows the whole receipt, or type them in.</div>`;
@@ -449,7 +452,7 @@ async function runScan(existing, files) {
     if (v.cashTips) setF('cashTips', v.cashTips);
     if (v.feePct != null && v.feePct > 0 && v.feePct <= 10) setF('feePct', v.feePct);
     if ((draftPhoto === undefined && !existing?.hasPhoto) || draftPhoto === null) draftPhoto = await shrinkImage(files[0]);
-    drawEdit(existing, { filled, checks: r.checks, derived: v.derived });
+    drawEdit(existing, { filled, checks: r.checks, derived: v.derived, verified: r.verified });
   } catch (err) {
     console.error(err);
     drawEdit(existing, { error: 'Scanning failed: ' + (err.message || err) + '. Check your connection the first time (the reader downloads once), or type the numbers in.' });
@@ -835,5 +838,12 @@ const ICON = {
 // ---------- boot ----------
 render();
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  // When a new version installs, reload, but never while a shift form is open.
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController) return;
+    if (/^#\/(add|edit)/.test(location.hash)) toast('Update ready. It applies next time you open Tippage');
+    else location.reload();
+  });
   navigator.serviceWorker.register('sw.js').catch(() => {});
 }

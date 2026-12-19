@@ -7,6 +7,8 @@
 //   sum(sales categories)                         = Total net sales
 //   non-cash + auto grat + cash − withheld        = Total tips & fees
 //   withheld                                      = fee% × (non-cash + auto grat)
+//   gross sales + auto grat + non-cash            = Total amount
+//   total net sales + tax                         = gross sales
 
 const AMT = /(\$?)\s*(\d{1,3}(?:[,.]\d{3})*|\d+)[.,](\d{2})(?!\d)/g;
 
@@ -65,6 +67,9 @@ const FIELDS = [
   ['cashTips',    (l) => /cash\s*tips/.test(l) && !/non/.test(l)],
   ['totalTips',   (l) => /total\s*tips/.test(l)],
   ['totalSales',  (l) => /total\s*n[ea]t/.test(l)],
+  ['grossSales',  (l) => /gr[o0]ss\s*sa/.test(l)],
+  ['totalAmount', (l) => /total\s*am[o0]/.test(l)],
+  ['tax',         (l) => /^\W*tax\b/.test(l)],
 ];
 
 /** One OCR text → candidate readings for every field. */
@@ -91,7 +96,10 @@ export function parseCandidates(text) {
 
     // The credit-tip audit total line: "Total $2424.43 $399.76 $2824.19" → middle is non-cash tips.
     const all = amountsOf(line);
-    if (/^\W*total\b/i.test(line) && all.length === 3) add(c.fields, 'nonCashTips', [all[1].cents]);
+    if (/^\W*total\b/i.test(line) && all.length === 3) {
+      add(c.fields, 'nonCashTips', [all[1].cents]);
+      add(c.fields, 'totalAmount', [all[2].cents]);
+    }
 
     if (/sales|100%/.test(low)) {
       if (/food\s*sales/.test(low)) add(c.sales, 'food', cand);
@@ -186,12 +194,31 @@ export function resolve(c, { defaultFeePct = 3 } = {}) {
     for (const w of [calcFee(gross), ...withheld]) if (w >= 0 && w <= gross * 0.1 && n + g + ca - w === tt) return w;
     return null;
   };
+  // Check A: tips balance against "Total tips & fees".
   let tips = null;
   if (totalTips.length && nonCash.length) tips = search([nonCash, grat, cash, totalTips], (p) => balancingFee(p) != null);
+
+  // Check B (independent lines): gross sales + auto grat + non-cash = Total amount.
+  const totalAmt = ranked(F.totalAmount);
+  const gross = ranked([...(F.grossSales || []), ...(out.totalSales != null ? (F.tax || []).map((t) => out.totalSales + t) : [])]);
+  let viaAmount = null;
+  if (!tips && totalAmt.length && gross.length && nonCash.length) {
+    viaAmount = search([nonCash, ranked(F.autoGrat).concat([0]), gross, totalAmt], ([n, g, gs, ta]) => n + g + gs === ta);
+  }
+
   if (tips) {
     const [n, g, ca, tt] = tips;
     Object.assign(out, { nonCashTips: n, autoGrat: g, cashTips: ca, totalTips: tt, withheld: balancingFee(tips) });
     verified.tips = true;
+  } else if (viaAmount) {
+    const [n, g] = viaAmount;
+    const ca = ranked(F.cashTips)[0];
+    Object.assign(out, { nonCashTips: n, autoGrat: g, cashTips: ca });
+    // A printed "Tips withheld" that's a plausible fee is kept; otherwise leave the fee alone.
+    const w = withheld.find((x) => x >= 0 && x <= (n + g) * 0.1);
+    if (w != null) out.withheld = w;
+    verified.tips = true;
+    verified.tipsVia = 'amount';
   } else {
     out.nonCashTips = nonCash[0]; out.autoGrat = ranked(F.autoGrat)[0]; out.cashTips = ranked(F.cashTips)[0];
     out.totalTips = totalTips[0]; out.withheld = withheld[0];
@@ -208,7 +235,7 @@ export function checkReceipt(p) {
   const checks = [];
   const sum = Object.values(p.sales).reduce((a, b) => a + b, 0);
   if (p.totalSales != null) checks.push({ key: 'sales', ok: sum === p.totalSales, label: 'Sales add up to total net sales', expected: p.totalSales, got: sum });
-  if (p.totalTips != null && p.nonCashTips != null) {
+  if (p.totalTips != null && p.nonCashTips != null && p.withheld != null) {
     const got = (p.nonCashTips || 0) + (p.autoGrat || 0) + (p.cashTips || 0) - (p.withheld || 0);
     checks.push({ key: 'tips', ok: got === p.totalTips, label: 'Tips add up to total tips & fees', expected: p.totalTips, got });
   }

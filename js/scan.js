@@ -104,7 +104,8 @@ export async function scanReceipts(files, { onProgress = () => {}, defaultFeePct
       cands.push(parseCandidates(data.text));
     }
     res = resolve(mergeCandidates(cands), { defaultFeePct });
-    const hasSales = res.result.totalSales != null, hasTips = res.result.totalTips != null;
+    // Keep re-reading until every section we found has been double-checked.
+    const hasSales = Object.keys(res.result.sales).length > 0, hasTips = res.result.nonCashTips != null;
     if ((!hasSales || res.verified.sales) && (!hasTips || res.verified.tips) && (hasSales || hasTips)) break;
   }
   onProgress(1, 'Done');

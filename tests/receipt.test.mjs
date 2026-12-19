@@ -48,4 +48,17 @@ assert.ok(checkReceipt(r).every((c) => c.ok));
 const { result: d } = resolve(parseCandidates(`Draft Beer (4) $40.00\nFood (57) $1,208.50\nLiquor (33) $565.00\nWine (1) $17.00\nWine Bottles (3) $206.00\nTotal net sales $2,100.50`));
 assert.equal(d.sales.na, 6400); assert.equal(d.derived, 'na');
 
+// Reported bug: "Total tips & fees" unreadable, non-cash misread 399.76 → 389.78 on one pass.
+// The Gross sales / Total amount lines must catch it.
+const bugA = `Total gratuity and fees $97.60\nNon-cash tips (19%) $389.78\nGross sales $2,326.83\nTotal amount $2,824.19`;
+const bugB = `Non-cash tips $399.76\nTotal gratuity and fees $97.60`;
+const one = resolve(parseCandidates(bugA));
+assert.equal(one.verified.tips, false, 'a lone misread must not count as verified');
+const both = resolve(mergeCandidates([parseCandidates(bugA), parseCandidates(bugB)]));
+assert.equal(both.result.nonCashTips, 39976);
+assert.ok(both.verified.tips && both.verified.tipsVia === 'amount');
+// Gross derived from net sales + tax works too
+const viaTax = resolve(parseCandidates(`Total net sales $2,100.50\nTax $226.33\nTotal gratuity and fees $97.60\nNon-cash tips $389.78\nNon-cash tips $399.76\nTotal amount $2,824.19`));
+assert.equal(viaTax.result.nonCashTips, 39976);
+
 console.log('all receipt tests passed');
