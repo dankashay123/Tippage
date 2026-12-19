@@ -70,7 +70,10 @@ export function compute(shift) {
   const netTips = cardTips + cash - tipOutTotal;
   const hours = shiftHours(shift.start, shift.end, shift.breakMin);
   const wages = Math.round(hours * (shift.wage || 0));
-  const totalPay = netTips + wages;
+  // Buyout share (event pay split by hours) only shows up on the paycheck, so it may be pending.
+  const buyout = shift.buyout ? shift.buyoutPay || 0 : 0;
+  const buyoutPending = !!shift.buyout && shift.buyoutPay == null;
+  const totalPay = netTips + wages + buyout;
 
   // Matches the receipt's "Non-cash tips (19%)": voluntary tips over net sales.
   const tipPct = bases.total ? (nonCash + cash) / bases.total : 0;
@@ -84,7 +87,7 @@ export function compute(shift) {
     nonCash, autoGrat, cash,
     grossCard, fee, cardTips,
     tipOuts, tipOutTotal,
-    netTips, hours, wages, totalPay,
+    netTips, hours, wages, buyout, buyoutPending, totalPay,
     tipsPerHour: hours ? netTips / hours : 0,
     effHourly: hours ? totalPay / hours : 0,
     tipPct,

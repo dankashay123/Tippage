@@ -46,16 +46,16 @@ const cents = (v) => Math.round(v * 100);
 // Label → field. Checked against the text before the line's first number.
 // Order matters: the first rule that matches a line wins.
 const RULES = [
-  ['skip', /\bytd\b|year.?to.?date|^\W*(rate|hours|current|description|earnings|deductions|taxes)\W*$/],
+  ['skip', /\by\W?t\W?d\b|year.?to.?date|^\W*(rate|hours|current|description|earnings|deductions|taxes)\W*$|\bpsl\b|accrued|balance|available|\b[fs]wt\b|\bex:/],
   ['cashTips', /cash\s*tips?|declared|tips?\s*(reported|declared)|reported\s*tips|tips?\s*cash/],
-  ['grat', /gratuit|service\s*(charge|chg|fee)|auto.?grat|\bsvc\b/],
-  ['cardTips', /(credit|card|cc|charged?|non.?cash|paid|payroll|tip\s*share|pooled?)\s*tips?|^\W*tips?\b|tips?\s*(paid|owed|credit|payout)/],
+  ['grat', /gratuit|serv\w*\s*(charge|chg|fee)|servfee|^\W*serv[^e\s]\w*$|auto.?grat|\bsvc\b/],
+  ['cardTips', /\b[co0]c\s*t[il1]ps?\b|(credit|card|cc|charged?|non.?cash|paid|payroll|tip\s*share|pooled?)\s*tips?|^\W*tips?\b|tips?\s*(paid|owed|credit|payout)/],
   ['ot', /^\W*(overtime|o\/?t\b|ot\s*(pay|hours|earn))|double\s*time/],
   ['reg', /^\W*(regular|reg\b|hourly|base\s*pay|straight|wages?\b|salary)/],
   ['gross', /gross|total\s*earnings/],
   ['taxes', /total\s*(employee\s*)?(taxes|tax|withholdings?)|^\W*taxes\s*(total|withheld)?\W*$|^\W*employee\s*taxes/],
-  ['net', /^\W*net\b|net\s*(pay|check|amount|wages|deposit)|take.?home|total\s*deposit/],
-  ['otherPay', /holiday|sick|vacation|pto|bonus|retro|commission|training|spread\s*of\s*hours|meal\s*premium/],
+  ['net', /^\W*net\b|\b[mn]?et\s*(pay|check|amount|wages|deposit)|take.?home|total\s*deposit/],
+  ['otherPay', /\both(er)?\.?\s*ear|other\s*earn|buy.?out|banquet|holiday|sick|vacation|pto|bonus|retro|commission|training|spread\s*of\s*hours|meal\s*premium/],
 ];
 
 // Column headers in a summary row, e.g. "Gross Pay  Taxes  Deductions  Net Pay".
@@ -102,6 +102,21 @@ function splitLine(line) {
   return { label: (i < 0 ? s : s.slice(0, i)).trim(), nums: numbersOf(line) };
 }
 
+const NUM_TOKEN = /^[-(*$]*\d[\d,]*(\.\d+)?\)?%?$/;
+/** Cut a row into [{label, nums}] runs: words followed by the numbers after them. */
+function segmentsOf(line) {
+  const toks = stripDates(line).split(/\s+/).filter(Boolean);
+  const segs = [];
+  let cur = null;
+  for (const t of toks) {
+    const isNum = NUM_TOKEN.test(t);
+    if (!cur || (!isNum && cur.nums.length)) segs.push(cur = { words: [], nums: [] });
+    if (isNum) cur.nums.push(...numbersOf(t));
+    else cur.words.push(t);
+  }
+  return segs.map((x) => ({ label: x.words.join(' ').replace(/[*:|]+$/, '').trim(), nums: x.nums }));
+}
+
 /**
  * Parse one paystub's text lines.
  * Returns { stub, found:Set, warnings:[] } with cents for money and hours as numbers.
@@ -135,11 +150,21 @@ export function parsePaystub(text) {
       const seg = /period|cycle/.test(l) ? line.slice(l.search(/period|cycle/)) : line;
       const pd = datesOf(seg).filter((d) => d !== stub.payDate);
       if (pd.length >= 2 && !stub.start) { [stub.start, stub.end] = pd[0] < pd[1] ? [pd[0], pd[1]] : [pd[1], pd[0]]; }
-      else if (/begin|start|from/.test(l) && (pd[0] || next()[0]) && !stub.start) stub.start = pd[0] || next()[0];
+      else if (/beg|start|from/.test(l) && (pd[0] || next()[0]) && !stub.start) stub.start = pd[0] || next()[0];
       else if (/end|through|thru|to\b/.test(l) && (pd[0] || next()[0]) && !stub.end) stub.end = pd[0] || next()[0];
     }
   });
   if (!stub.payDate && allDates.length) stub.payDate = [...allDates].sort().pop();
+  if (!stub.start || !stub.end) {
+    // Labels unreadable (blurry photo): latest date is payday, the two before it the period.
+    const u = [...new Set(allDates)].sort().filter((d) => d <= stub.payDate);
+    const i = u.indexOf(stub.payDate);
+    if (i >= 2) {
+      const [a, z] = [u[i - 2], u[i - 1]];
+      const days = (Date.parse(z) - Date.parse(a)) / 864e5, lag = (Date.parse(stub.payDate) - Date.parse(z)) / 864e5;
+      if (days >= 5 && days <= 31 && lag <= 21) { stub.start ||= a; stub.end ||= z; }
+    }
+  }
 
   // --- header row of labels with a row of numbers under it (summary boxes) ---
   const used = new Set();
@@ -161,34 +186,61 @@ export function parsePaystub(text) {
   });
 
   // --- label lines ---
+  // A printed row can hold two columns ("SERVER 17.13 12.60 215.84  MCARE 17.86 96.65"),
+  // so each row is cut into label + numbers segments and every segment is read alone.
   lines.forEach((line, i) => {
     if (used.has(i)) return;
-    let { label, nums } = splitLine(line);
-    if (!label) return;
-    const k = classify(label);
-    if (!k || k === 'skip') return;
-    if (!nums.length) {
-      // value sits on the next line by itself ("Net Pay" / "$1,234.56")
-      const nx = splitLine(lines[i + 1] || '');
-      if (nx.label || !nx.nums.length) return;
-      nums = nx.nums;
-    }
-    const isHoursOnly = /hours|hrs/i.test(label) && !/pay|earn|wage|amount/i.test(label);
-    if (k === 'reg' || k === 'ot') {
-      if (isHoursOnly) { if (!stub[k + 'Hours']) stub[k + 'Hours'] = nums[0].v; return; }
+    const segs = segmentsOf(line);
+    segs.forEach((seg, si) => {
+      let { label, nums } = seg;
+      if (!label) return;
+      let k = classify(label);
+      if (k === 'skip') return;
+      if (!k) {
+        // A job title with its own rate: "BARTEND 17.13  5.75  98.50"
+        const e = nums.length >= 3 ? earningOf(nums) : null;
+        if (e && e.rate >= 2 && e.rate <= 100 && e.hours > 0 && e.hours <= 120) k = 'reg';
+        else return;
+      }
+      if (!nums.length) {
+        if (si < segs.length - 1) return;
+        // value sits on the next line by itself ("Net Pay" / "$1,234.56")
+        const nx = segmentsOf(lines[i + 1] || '');
+        if (nx.length !== 1 || nx[0].label || !nx[0].nums.length) return;
+        nums = nx[0].nums;
+      }
+      const isHoursOnly = /hours|hrs/i.test(label) && !/pay|earn|wage|amount/i.test(label);
+      if (k === 'reg' || k === 'ot') {
+        if (isHoursOnly) { if (!stub[k + 'Hours']) stub[k + 'Hours'] = nums[0].v; return; }
+        const e = earningOf(nums);
+        if (!e) return;
+        add(k + 'Pay', cents(e.amount));
+        if (e.hours) stub[k + 'Hours'] = Math.round((stub[k + 'Hours'] + e.hours) * 100) / 100;
+        if (e.rate && k === 'reg' && !stub.rate) stub.rate = cents(e.rate);
+        return;
+      }
+      if (['gross', 'net', 'taxes'].includes(k) && found.has(k)) return; // first one is "current"
+      const money = nums.find((n) => n.dec) || nums[0];
+      if (k === 'taxes' || k === 'net' || k === 'gross') { stub[k] = Math.abs(cents(money.v)); found.add(k); return; }
       const e = earningOf(nums);
-      if (!e) return;
-      add(k + 'Pay', cents(e.amount));
-      if (e.hours) stub[k + 'Hours'] += e.hours;
-      if (e.rate && k === 'reg' && !stub.rate) stub.rate = cents(e.rate);
-      return;
-    }
-    if (['gross', 'net', 'taxes'].includes(k) && found.has(k)) return; // first one is "current"
-    const money = nums.find((n) => n.dec) || nums[0];
-    if (k === 'taxes' || k === 'net' || k === 'gross') { stub[k] = Math.abs(cents(money.v)); found.add(k); return; }
-    const e = earningOf(nums);
-    if (e) add(k, cents(e.amount));
+      if (e) add(k, cents(e.amount));
+    });
   });
+
+  // Unlabeled totals row at the bottom ("1231.98   6665.80   247.95"): gross, YTD, deductions.
+  const earnedNow = stub.regPay + stub.otPay + stub.cardTips + stub.grat + stub.otherPay;
+  for (const line of lines) {
+    if (/[a-z]/i.test(stripDates(line))) continue;
+    const vals = numbersOf(line).filter((n) => n.dec).map((n) => cents(n.v));
+    if (vals.length < 2) continue;
+    let g = vals.find((v) => earnedNow && Math.abs(v - earnedNow) <= 1);
+    // Lines misread? The row's first amount above net pay is still the gross.
+    if (g == null && stub.net && !found.has('gross')) g = vals.find((v) => v > stub.net && v < stub.net * 3);
+    if (g == null) continue;
+    if (!found.has('gross')) { stub.gross = g; found.add('gross'); }
+    const d = stub.net && vals.find((v) => Math.abs(stub.gross - v - stub.net) <= 1);
+    if (d && !found.has('taxes')) { stub.taxes = d; found.add('taxes'); }
+  }
 
   // "Total hours" when regular hours weren't on the earning line
   if (!stub.regHours) {
@@ -199,12 +251,14 @@ export function parsePaystub(text) {
   // --- sanity checks ---
   const earned = stub.regPay + stub.otPay + stub.cardTips + stub.grat + stub.otherPay;
   if (!stub.gross && earned) { stub.gross = earned + stub.cashTips; found.add('gross~'); }
+  if (!found.has('taxes') && stub.gross && found.has('net') && stub.gross > stub.net) stub.taxes = stub.gross - stub.net; // taxes + deductions
   if (!found.has('net')) warnings.push("Couldn't find net pay");
   if (!stub.payDate) warnings.push("Couldn't find the pay date");
   if (!stub.start || !stub.end) warnings.push("Couldn't find the pay period");
   if (stub.net && stub.gross && stub.net > stub.gross + 1) warnings.push('Net pay is more than gross: check the amounts');
   const g = stub.gross;
   stub.grossChecks = !!g && (Math.abs(earned - g) <= 2 || Math.abs(earned + stub.cashTips - g) <= 2);
+  if (g && earned && !stub.grossChecks) warnings.push(`The lines add up to $${(earned / 100).toFixed(2)} but gross is $${(g / 100).toFixed(2)}. Check against the original`);
   return { stub, found, warnings };
 }
 

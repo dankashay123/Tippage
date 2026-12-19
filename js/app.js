@@ -70,10 +70,10 @@ const fmtTime = (t) => {
 // ---------- aggregates ----------
 const sorted = () => [...shifts].sort((a, b) => (b.date + b.start).localeCompare(a.date + a.start));
 function summarize(list) {
-  const s = { n: list.length, net: 0, wages: 0, pay: 0, hours: 0, sales: 0, card: 0, cash: 0, tipOut: 0, guests: 0, vol: 0, qualified: 0, autoGrat: 0 };
+  const s = { n: list.length, net: 0, wages: 0, buyout: 0, pay: 0, hours: 0, sales: 0, card: 0, cash: 0, tipOut: 0, guests: 0, vol: 0, qualified: 0, autoGrat: 0 };
   for (const sh of list) {
     const r = compute(sh);
-    s.net += r.netTips; s.wages += r.wages; s.pay += r.totalPay; s.hours += r.hours;
+    s.net += r.netTips; s.wages += r.wages; s.buyout += r.buyout; s.pay += r.totalPay; s.hours += r.hours;
     s.sales += r.totalSales; s.card += r.cardTips; s.cash += r.cash; s.tipOut += r.tipOutTotal;
     s.guests += sh.guests || 0; s.vol += r.nonCash + r.cash; s.qualified += r.qualifiedTips; s.autoGrat += r.autoGrat;
   }
@@ -95,7 +95,7 @@ function render() {
   if (currentRoute) scrollMem[currentRoute] = window.scrollY;
   if (currentRoute === 'add' && route !== 'add' && dirty) stashDraft(); // leaving mid-entry: keep it
   currentRoute = route;
-  const tabOf = { stub: 'shifts', stubedit: 'shifts', import: 'shifts', shift: 'shifts', edit: 'shifts' }[route] || route;
+  const tabOf = { paychecks: 'shifts', stub: 'shifts', stubedit: 'shifts', import: 'shifts', shift: 'shifts', edit: 'shifts' }[route] || route;
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.route === tabOf));
   if (!settings.onboarded && !shifts.length && route === 'home') return renderWelcome();
   renderRoute(route, id);
@@ -113,6 +113,7 @@ function renderRoute(route, id) {
     case 'insights': return renderInsights();
     case 'settings': return renderSettings();
     case 'import': return renderImport();
+    case 'paychecks': shiftsTab = 'pay'; return renderShifts();
     case 'stub': return renderStub(id);
     case 'stubedit': return renderStubEdit(id);
     default: return renderHome();
@@ -148,9 +149,10 @@ function sparkline(values, labels, upto = values.length - 1) {
 function shiftRow(sh) {
   const r = compute(sh);
   const meta = [sh.section, sh.type, r.hours ? hrs(r.hours) : ''].filter(Boolean).join(' · ');
+  const bo = sh.buyout ? ` <span class="badge ${r.buyoutPending ? 'warn' : 'ok'}">${r.buyoutPending ? 'Buyout · awaiting paycheck' : 'Buyout ' + usd(r.buyout)}</span>` : '';
   return `<a class="row" href="#/shift/${sh.id}">
     <div class="date-chip"><span>${DOW[dow(sh.date)]}</span><b>${parseD(sh.date).getDate()}</b></div>
-    <div class="grow"><div class="t">${relDate(sh.date)}</div><div class="m">${esc(meta)}</div></div>
+    <div class="grow"><div class="t">${relDate(sh.date)}</div><div class="m">${esc(meta)}${bo}</div></div>
     <div class="right"><div class="t money">${usd(r.netTips)}</div><div class="m">${r.hours ? usd(r.effHourly) + '/hr' : usd0(r.totalSales) + ' sales'}</div></div>
   </a>`;
 }
@@ -224,7 +226,7 @@ function renderHome() {
     <section class="hero card">
       <div class="hero-l">This pay week · ${fmtShort(ws)} – ${fmtShort(addDays(ws, 6))}</div>
       <div class="hero-v money" data-count="${week.pay}">${usd(week.pay)}</div>
-      <div class="hero-s">${usd(week.net)} tips${week.wages ? ` + ${usd(week.wages)} wages` : ''} · ${nShifts(week.n)} · ${hrs(week.hours)}</div>
+      <div class="hero-s">${usd(week.net)} tips${week.wages ? ` + ${usd(week.wages)} wages` : ''}${week.buyout ? ` + ${usd(week.buyout)} buyout` : ''} · ${nShifts(week.n)} · ${hrs(week.hours)}</div>
       ${sparkline(daily, days.map((d) => DOW[dow(d)][0]), Math.max(0, days.indexOf(t)))}
       ${lastWeek.n ? `<div class="pill ${delta >= 0 ? 'up' : 'down'}">${delta >= 0 ? '▲' : '▼'} ${usd0(Math.abs(delta))} vs last week</div>` : ''}
       ${goal ? `<div class="goal"><div class="goal-bar"><div style="width:${goalPct * 100}%"></div></div>
@@ -233,6 +235,7 @@ function renderHome() {
 
     ${ctaCard()}
     ${paycheckCard()}
+    ${buyoutCard()}
     <div class="grid3">
       ${stat('Per hour', week.hours ? usd(week.perHour) : '—', 'this week')}
       ${stat(MONTHS[parseD(t).getMonth()], usd0(month.pay), nShifts(month.n))}
@@ -353,7 +356,7 @@ function newShift() {
     feePct: settings.feePct,
     tipOuts: (tpl?.tipOuts || settings.tipOuts).map((t) => ({ name: t.name, pct: t.pct, base: t.base })),
     wage: tpl?.wage ?? settings.wage,
-    notes: '', photos: [],
+    notes: '', photos: [], buyout: false, buyoutPay: null,
   };
 }
 
@@ -442,6 +445,9 @@ function drawEdit(existing, scan, restored = false) {
         <div class="dup" id="dup" hidden></div>
         <div class="field"><span>Section</span>${chips('section', settings.sections, draft.section)}</div>
         <div class="field"><span>Shift</span>${chips('type', settings.shiftTypes, draft.type)}</div>
+        <label class="switch-row"><div class="grow"><b>Buyout today?</b><span>Your share only shows up on the paycheck. This shift is flagged until you import that paystub.</span></div>
+          <span class="tog"><input type="checkbox" name="buyout" ${draft.buyout ? 'checked' : ''}><span></span></span></label>
+        <div id="bo-pay" ${draft.buyout ? '' : 'hidden'}>${money('buyoutPay', 'Buyout pay', draft.buyoutPay, draft.buyoutFrom && draft.buyoutFrom !== 'manual' ? 'from paystub' : 'leave blank until payday')}</div>
       </section>
 
       <section class="card">
@@ -505,6 +511,8 @@ function drawEdit(existing, scan, restored = false) {
       el.closest('.to-row').classList.toggle('ovr', draft.tipOuts[i].override != null);
     }
     else if (['nonCashTips', 'autoGrat', 'cashTips', 'wage'].includes(el.name)) draft[el.name] = toCents(el.value);
+    else if (el.name === 'buyout') { draft.buyout = el.checked; $('#bo-pay').hidden = !el.checked; if (!el.checked) { draft.buyoutPay = null; draft.buyoutFrom = null; } }
+    else if (el.name === 'buyoutPay') { draft.buyoutPay = el.value.trim() === '' ? null : toCents(el.value); draft.buyoutFrom = draft.buyoutPay == null ? null : 'manual'; }
     else if (el.name === 'feePct') draft.feePct = parseFloat(el.value) || 0;
     else if (['guests', 'breakMin'].includes(el.name)) draft[el.name] = parseInt(el.value) || 0;
     else draft[el.name] = el.value;
@@ -799,9 +807,11 @@ function renderDetail(id) {
         ['Hours', hrs(r.hours) + (sh.breakMin ? ` (${sh.breakMin}m break)` : '')],
         ['Wage', sh.wage ? usd(sh.wage) + '/hr' : 'Not set'],
         ['Wages earned', usd(r.wages)],
-        ['Take-home (tips + wages)', usd(r.totalPay), 'strong'],
+        sh.buyout ? ['Buyout share', r.buyoutPending ? '<span class="badge warn">Awaiting paycheck</span>' : usd(r.buyout) + (sh.buyoutFrom && sh.buyoutFrom !== 'manual' ? ' <em>from paystub</em>' : '')] : null,
+        [sh.buyout ? 'Take-home (tips + wages + buyout)' : 'Take-home (tips + wages)', usd(r.totalPay), 'strong'],
         ['Effective hourly', r.hours ? usd(r.effHourly) : '—'],
-      ])}
+      ].filter(Boolean))}
+      ${r.buyoutPending ? '<p class="chk warn">Buyout pay fills in when you import the paystub for this week (Shifts → Paychecks), or tap Edit to type it in.</p>' : ''}
     </section>
     ${sh.notes ? `<section class="card"><h3>Notes</h3><p class="notes">${esc(sh.notes)}</p></section>` : ''}
     ${shiftPhotos(sh).length ? `<section class="card"><h3>Photos</h3><div class="gallery" id="gallery"></div></section>` : ''}
@@ -1162,7 +1172,7 @@ const ICON = {
 // ---------- PAYCHECKS (paystubs) ----------
 const STUB_MONEY = [
   ['regPay', 'Regular pay'], ['otPay', 'Overtime pay'], ['cardTips', 'Card tips'], ['grat', 'Gratuity / service charge'],
-  ['cashTips', 'Cash tips (declared)'], ['otherPay', 'Other pay'], ['gross', 'Gross pay'], ['taxes', 'Taxes'], ['net', 'Net pay'],
+  ['cashTips', 'Cash tips (declared)'], ['otherPay', 'Other earnings (buyout)'], ['gross', 'Gross pay'], ['taxes', 'Taxes'], ['net', 'Net pay'],
 ];
 const sortedStubs = () => [...stubs].sort((a, b) => (b.payDate || '').localeCompare(a.payDate || ''));
 const shiftFacts = () => shifts.map((s) => {
@@ -1314,7 +1324,7 @@ function renderImport() {
           <div class="two">${field(i, 'regHours', 'Regular hours', 'hours')}${field(i, 'regPay', 'Regular pay')}</div>
           <div class="two">${field(i, 'otHours', 'Overtime hours', 'hours')}${field(i, 'otPay', 'Overtime pay')}</div>
           <div class="two">${field(i, 'cardTips', 'Card tips')}${field(i, 'grat', 'Gratuity')}</div>
-          <div class="two">${field(i, 'cashTips', 'Cash tips')}${field(i, 'otherPay', 'Other pay')}</div>
+          <div class="two">${field(i, 'cashTips', 'Cash tips')}${field(i, 'otherPay', 'Other earnings (buyout)')}</div>
           <div class="two">${field(i, 'gross', 'Gross')}${field(i, 'taxes', 'Taxes')}</div>
           <div class="two">${field(i, 'net', 'Net pay')}<span></span></div>
         </details>
@@ -1364,12 +1374,48 @@ async function commitImport() {
     n++;
   }
   saveStubs(stubs);
+  const nb = applyBuyouts(stubs.slice(-n));
   requestPersistence();
   importState = null;
   shiftsTab = 'pay';
   scrollMem.shifts = 0;
   location.replace('#/shifts');
-  toast(`Added ${n} paycheck${n === 1 ? '' : 's'}`);
+  toast(`Added ${n} paycheck${n === 1 ? '' : 's'}${nb ? ` · buyout pay added to ${nShifts(nb)}` : ''}`);
+}
+
+/**
+ * Put each paystub's buyout pay (Other earnings) on the buyout shifts in its pay period,
+ * split by hours worked like the restaurant splits it. Amounts typed by hand are left alone.
+ * Returns how many shifts changed.
+ */
+function applyBuyouts(list) {
+  let changed = 0;
+  for (const st of list) {
+    if (!st.start || !st.end) continue;
+    const mine = shifts.filter((s) => s.buyout && s.date >= st.start && s.date <= st.end && s.buyoutFrom !== 'manual');
+    // ones this paystub filled before go back to pending, then get refilled
+    for (const s of shifts) if (s.buyoutFrom === st.id && !mine.includes(s)) { s.buyoutPay = null; s.buyoutFrom = null; changed++; }
+    if (!mine.length) continue;
+    const manual = shifts.filter((s) => s.buyout && s.date >= st.start && s.date <= st.end && s.buyoutFrom === 'manual').reduce((a, s) => a + (s.buyoutPay || 0), 0);
+    const pool = Math.max(0, (st.otherPay || 0) - manual);
+    if (!pool) { for (const s of mine) if (s.buyoutFrom === st.id) { s.buyoutPay = null; s.buyoutFrom = null; changed++; } continue; }
+    const hours = mine.map((s) => compute(s).hours || 1);
+    const total = hours.reduce((a, b) => a + b, 0);
+    let left = pool;
+    mine.forEach((s, i) => {
+      const share = i === mine.length - 1 ? left : Math.round((pool * hours[i]) / total);
+      left -= share;
+      if (s.buyoutPay !== share || s.buyoutFrom !== st.id) changed++;
+      s.buyoutPay = share; s.buyoutFrom = st.id;
+    });
+  }
+  if (changed) saveShifts(shifts);
+  return changed;
+}
+function clearBuyouts(stubId) {
+  let n = 0;
+  for (const s of shifts) if (s.buyoutFrom === stubId) { s.buyoutPay = null; s.buyoutFrom = null; n++; }
+  if (n) saveShifts(shifts);
 }
 
 // --- detail ---
@@ -1414,7 +1460,7 @@ function renderStub(id) {
         st.cardTips ? ['Card tips', usd(st.cardTips)] : null,
         st.grat ? ['Gratuity / service charge', usd(st.grat)] : null,
         st.cashTips ? ['Cash tips <em>declared</em>', usd(st.cashTips)] : null,
-        st.otherPay ? ['Other pay', usd(st.otherPay)] : null,
+        st.otherPay ? ['Other earnings <em>buyout</em>', usd(st.otherPay)] : null,
         ['Gross pay', usd(st.gross), 'strong'],
         st.taxes ? ['Taxes', '−' + usd(st.taxes)] : null,
         ['Net pay', usd(st.net), 'total'],
@@ -1479,11 +1525,12 @@ function deleteStub(id) {
   if (i < 0) return;
   const [st] = stubs.splice(i, 1);
   saveStubs(stubs);
+  clearBuyouts(st.id);
   shiftsTab = 'pay';
   location.replace('#/shifts');
   toast('Paycheck deleted', {
     action: 'Undo', ms: 6000,
-    run: () => { stubs.push(st); saveStubs(stubs); render(); },
+    run: () => { stubs.push(st); saveStubs(stubs); applyBuyouts([st]); render(); },
     done: async () => { if (st.fileKey && !stubs.some((s) => s.fileKey === st.fileKey)) { try { await delPhoto(st.fileKey); } catch {} } },
   });
 }
@@ -1508,7 +1555,7 @@ function renderStubEdit(id) {
       </section>
       <section class="card"><h3>Tips</h3>
         <div class="two">${money('cardTips', 'Card tips', st.cardTips)}${money('grat', 'Gratuity', st.grat)}</div>
-        <div class="two">${money('cashTips', 'Cash tips', st.cashTips, 'declared')}${money('otherPay', 'Other pay', st.otherPay)}</div>
+        <div class="two">${money('cashTips', 'Cash tips', st.cashTips, 'declared')}${money('otherPay', 'Other earnings', st.otherPay, 'buyout')}</div>
       </section>
       <section class="card"><h3>Totals</h3>
         <div class="two">${money('gross', 'Gross pay', st.gross)}${money('taxes', 'Taxes', st.taxes)}</div>
@@ -1533,9 +1580,21 @@ function renderStubEdit(id) {
     if (existing) Object.assign(existing, next);
     else { next.id = uid(); stubs.push(next); }
     saveStubs(stubs);
-    toast(existing ? 'Saved' : 'Paycheck added');
+    const nb = applyBuyouts([existing || next]);
+    toast((existing ? 'Saved' : 'Paycheck added') + (nb ? ` · buyout pay updated on ${nShifts(nb)}` : ''));
     location.replace('#/stub/' + (existing ? existing.id : next.id));
   };
+}
+
+/** Home: buyout shifts still waiting for their paycheck. */
+function buyoutCard() {
+  const waiting = sorted().filter((s) => s.buyout && s.buyoutPay == null);
+  if (!waiting.length) return '';
+  const first = waiting[waiting.length - 1];
+  return `<a class="card cta pc warn" href="#/paychecks">
+    <div class="cta-i">$</div>
+    <div class="grow"><b>${waiting.length === 1 ? `Buyout on ${fmtDate(first.date)}` : `${waiting.length} buyouts`} waiting for payday</b><span>Import the paystub when it comes and your share gets added</span></div>
+    <span class="chev">›</span></a>`;
 }
 
 /** Home: latest paycheck that overlaps logged shifts. */

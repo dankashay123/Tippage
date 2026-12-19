@@ -123,4 +123,72 @@ t('compare: overtime past 40 in a week', () => {
   assert.equal(r.rows.find((x) => x.key === 'wages').ok, true);
 });
 
+// Job-title earnings, deductions on the same rows, unlabeled totals row (synthetic values)
+const titled = `
+SAMPLE GRILL LLC          DBA SAMPLE GRILL #1234          PERIOD BEG: 11/02/26     DD 00101010
+ANYTOWN WA 98000          100 Main Street                 PERIOD END: 11/08/26
+                                                          CHECK DATE: 11/17/26     NET PAY      811.41
+NAME: JORDAN Q. PUBLIC     EMP#: 0001    SSN#: XXX-XX-0000
+EARNINGS      HOURS      GROSS      YEAR-TO-DATE    DEDUCTIONS     CURRENT    YEAR-TO-DATE
+BARTEND 17.13    4.50     77.09                     SOC-SEC         60.11      300.00
+SERVER 17.13    10.25    175.58                     MCARE           14.06       70.00
+                                                    FED TAX         79.95      500.00
+************    **14.75  ***252.67   **1800.00      LLI              2.00       12.00
+OTH EAR                   150.00      400.00        WA CARES         4.49       20.00
+SERVFEE                   305.40      900.00        WA PFML          6.21       28.00
+CC TIPS                   261.36     2500.00
+Y-T-D HOURS    100.25
+Y-T-D SALES  15000.00
+PSL-ACCRUED      0.37
+PSL-BALANCE     20.00
+FWT:S EX:00
+                          969.43     5600.00                       158.02
+`;
+
+t('job-title earnings with deductions on the same rows', () => {
+  const { stub, warnings } = parsePaystub(titled);
+  assert.equal(stub.payDate, '2026-11-17');
+  assert.equal(stub.start, '2026-11-02');
+  assert.equal(stub.end, '2026-11-08');
+  assert.equal(stub.regHours, 14.75);
+  assert.equal(stub.regPay, 25267);
+  assert.equal(stub.rate, 1713);
+  assert.equal(stub.otherPay, 15000);
+  assert.equal(stub.grat, 30540);
+  assert.equal(stub.cardTips, 26136);
+  assert.equal(stub.cashTips, 0);
+  assert.equal(stub.gross, 96943);
+  assert.equal(stub.taxes, 15802);
+  assert.equal(stub.net, 81141);
+  assert.equal(stub.grossChecks, true);
+  assert.deepEqual(warnings, []);
+});
+
+t('same layout through blurry OCR (labels mangled)', () => {
+  const ocr = `SAMPLE GRL LUC          DBA SAMPLE GRILL #1Z34
+sacome 11/02/26
+ANYTOWN WA 98000     100 Main Strwat     avon: 11/08/26     DD 00101010
+owcenare 11/17/26     MET PAY        811.41
+EARNINGS     | HOURS |         GROSS    YEAR-TO-DATE | [DEDUCTIONS |       CURRENT    YEAR-TO-DATE
+BARTEND 17.13           4.50%              77.09                       20C«5EC                     6O.11             3OO.00
+SERVER 17.13        10.25          175.58                 MNCARE                 14.06          70.00
+FED TAX                 79.95            500.00
+'RRVVERRINE        **14.75        ee252. 67        **1800.00    LEX                    2.00           12.00
+OTH EAR                                  150.00             400.00     WA CARES                     4.49              20.00
+SERVIEX                                 305.40            900.00     WA PIML                     6.21              28.00
+oC TIPS                                 261.36           2500.00
+Y«T«D NOURS            100.25
+PEL-ACCRUED          0.37
+969.43       5600.00                          158.0%`;
+  const { stub } = parsePaystub(ocr);
+  assert.equal(stub.payDate, '2026-11-17');
+  assert.equal(stub.start, '2026-11-02');
+  assert.equal(stub.end, '2026-11-08');
+  assert.equal(stub.regPay, 25267);
+  assert.equal(stub.otherPay, 15000);
+  assert.equal(stub.grat, 30540);
+  assert.equal(stub.cardTips, 26136);
+  assert.equal(stub.net, 81141);
+});
+
 console.log(`\n${n} passed`);

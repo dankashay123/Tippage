@@ -113,10 +113,37 @@ export async function scanReceipts(files, { onProgress = () => {}, defaultFeePct
 }
 
 
-/** Plain OCR text of one image (used for photographed paystubs). */
+/** Plain OCR text of one image (used for paystubs). */
 export async function ocrImage(blob, { onProgress = () => {} } = {}) {
   const w = await getWorker((m) => m.status === 'recognizing text' && onProgress(m.progress));
-  const img = await cleanImage(blob, { side: 2600, T: 0.14 });
+  const img = (await isDigital(blob)) ? await upscale(blob) : await cleanImage(blob, { side: 2600, T: 0.14 });
   const { data } = await w.recognize(img);
   return data.text;
+}
+
+/** Screenshots/exports are mostly flat white: they read best enlarged, not thresholded. */
+async function isDigital(blob) {
+  const bmp = await createImageBitmap(blob);
+  const k = Math.min(1, 300 / Math.max(bmp.width, bmp.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+  const x = c.getContext('2d');
+  x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height);
+  x.drawImage(bmp, 0, 0, c.width, c.height);
+  const d = x.getImageData(0, 0, c.width, c.height).data;
+  let white = 0;
+  for (let i = 0; i < d.length; i += 4) if (d[i] > 245 && d[i + 1] > 245 && d[i + 2] > 245) white++;
+  return white / (d.length / 4) > 0.6;
+}
+
+async function upscale(blob) {
+  const bmp = await createImageBitmap(blob);
+  const k = Math.min(4, Math.max(1, 2400 / bmp.width));
+  const c = document.createElement('canvas');
+  c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+  const x = c.getContext('2d');
+  x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); // transparent PNGs → white page
+  x.imageSmoothingQuality = 'high';
+  x.drawImage(bmp, 0, 0, c.width, c.height);
+  return c;
 }
