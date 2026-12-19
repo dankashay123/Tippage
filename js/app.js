@@ -5,7 +5,7 @@ import {
   loadStubs, saveStubs,
 } from './store.js';
 import { compareStub, sameStub, wagesWithOT } from './paystub-parse.js';
-import { estimatePaycheck, earningsFromShifts } from './payroll.js';
+import { estimatePaycheck, earningsFromShifts, taxYear, RATES_YEAR } from './payroll.js';
 
 // ---------- state ----------
 let settings = loadSettings();
@@ -96,7 +96,7 @@ function render() {
   if (currentRoute) scrollMem[currentRoute] = window.scrollY;
   if (currentRoute === 'add' && route !== 'add' && dirty) stashDraft(); // leaving mid-entry: keep it
   currentRoute = route;
-  const tabOf = { paycheck: 'shifts', paychecks: 'shifts', stub: 'shifts', stubedit: 'shifts', import: 'shifts', shift: 'shifts', edit: 'shifts' }[route] || route;
+  const tabOf = { taxes: 'shifts', paycheck: 'shifts', paychecks: 'shifts', stub: 'shifts', stubedit: 'shifts', import: 'shifts', shift: 'shifts', edit: 'shifts' }[route] || route;
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.route === tabOf));
   if (!settings.onboarded && !shifts.length && route === 'home') return renderWelcome();
   renderRoute(route, id);
@@ -116,6 +116,7 @@ function renderRoute(route, id) {
     case 'import': return renderImport();
     case 'paychecks': shiftsTab = 'pay'; return renderShifts();
     case 'paycheck': return renderPayEstimate(id);
+    case 'taxes': return renderTaxes(id);
     case 'stub': return renderStub(id);
     case 'stubedit': return renderStubEdit(id);
     default: return renderHome();
@@ -236,6 +237,8 @@ function renderHome() {
     </section>
 
     ${ctaCard()}
+    ${ratesCard()}
+    ${backupCard()}
     ${nextPayCard()}
     ${paycheckCard()}
     ${buyoutCard()}
@@ -256,12 +259,20 @@ function renderHome() {
         `<div class="empty-state"><img class="logo-empty" src="icons/logo.jpg" alt=""><p>No shifts yet. After your next checkout, tap <b>+</b> and scan your receipt.</p><a class="btn" href="#/add">${ICON.plus} Log a shift</a></div>`}
     </section>
 
-    ${year.n ? `<section class="card">
+    ${(() => {
+      const ty = taxYear(stubs, { year: t.slice(0, 4), filing: settings.filing || 'single', today: t });
+      if (ty.ytd.n) return `<a class="card" href="#/taxes" style="display:block">
+        <div class="card-h"><h2>No Tax on Tips</h2><span class="muted">${t.slice(0, 4)} · from paystubs ›</span></div>
+        <div class="goal"><div class="goal-bar alt"><div style="width:${Math.min(100, ty.ytd.tips / cap * 100)}%"></div></div>
+        <div class="goal-t"><span>${usd0(ty.ytd.tips)} qualified tips</span><span>${usd0(cap)} cap</span></div></div>
+        <p class="fine">Estimated ${ty.refund >= 0 ? 'refund' : 'to owe'}: <b>${usd0(Math.abs(ty.refund))}</b>${ty.tipsSaving > 0 ? `, the tips deduction saves you ${usd0(ty.tipsSaving)}` : ''}. Tap for your W-2 so far.</p></a>`;
+      return year.n ? `<section class="card">
       <div class="card-h"><h2>No Tax on Tips</h2><span class="muted">${t.slice(0, 4)} est.</span></div>
       <div class="goal"><div class="goal-bar alt"><div style="width:${Math.min(100, year.qualified / cap * 100)}%"></div></div>
       <div class="goal-t"><span>${usd0(year.qualified)} qualified tips</span><span>${usd0(cap)} cap</span></div></div>
-      <p class="fine">Net tips you kept, minus auto-gratuity (mandatory service charges don't qualify). This is an estimate, not tax advice. Your W-2 is what counts.</p>
-    </section>` : ''}
+      <p class="fine">Net tips you kept, minus auto-gratuity (mandatory service charges don't qualify). Import your paystubs for exact numbers and a refund estimate.</p>
+    </section>` : '';
+    })()}
   `;
 }
 
@@ -291,15 +302,7 @@ function renderShifts() {
   }
   const dows = Array.from({ length: 7 }, (_, i) => `<div class="cal-h">${DOW[(i + settings.weekStart) % 7][0]}</div>`).join('');
 
-  // list grouped by pay week
-  const list = sorted().filter((s) => (calDay ? s.date === calDay : true));
-  const groups = [];
-  for (const s of list) {
-    const w = weekStartOf(s.date);
-    let g = groups[groups.length - 1];
-    if (!g || g.w !== w) groups.push(g = { w, items: [] });
-    g.items.push(s);
-  }
+  const facets = shiftFacets();
 
   view.innerHTML = `
     ${header('Shifts', `${shifts.length} logged`, `<a class="icon-btn" href="#/add" aria-label="Add shift">${ICON.plus}</a>`)}
@@ -312,16 +315,14 @@ function renderShifts() {
       </div>
       <div class="cal-g">${dows}${cells}</div>
     </section>
-    ${calDay ? `<div class="filter-chip">Showing ${fmtDate(calDay)} <button data-clear>Clear ✕</button></div>` : ''}
-    ${groups.length ? groups.map((g) => {
-      const s = summarize(g.items);
-      return `<section class="card">
-        <div class="card-h"><h2>Week of ${fmtShort(g.w)}</h2><span class="money">${usd(s.pay)}</span></div>
-        <div class="muted small wk-meta">${usd(s.net)} tips · ${hrs(s.hours)} · ${s.hours ? usd(s.perHour) + '/hr' : ''}</div>
-        <div class="list">${g.items.map(shiftRow).join('')}</div>
-      </section>`;
-    }).join('') : `<div class="empty-state"><p>${calDay ? 'No shift on this day.' : 'No shifts logged yet.'}</p><a class="btn" href="#/add${calDay ? '' : ''}" ${calDay ? `data-addday="${calDay}"` : ''}>Log a shift</a></div>`}
+    ${shifts.length > 1 ? `<div class="search">
+      <label class="search-in">${ICON.search}<input type="search" id="sq" placeholder="Search notes, months, sections…" value="${esc(shiftQ)}" autocomplete="off" enterkeyhint="search"></label>
+      <div class="chips fchips" id="fchips">${facets.map((f) => `<button type="button" class="chip sm ${shiftF.has(f.k) ? 'on' : ''}" data-f="${esc(f.k)}">${esc(f.label)}</button>`).join('')}</div>
+    </div>` : ''}
+    <div id="shift-list">${shiftListHtml()}</div>
   `;
+  const sq = $('#sq');
+  if (sq) sq.oninput = () => { shiftQ = sq.value; $('#shift-list').innerHTML = shiftListHtml(); };
 
   view.onclick = (e) => {
     const tb = e.target.closest('[data-tab]');
@@ -331,12 +332,71 @@ function renderShifts() {
     const day = e.target.closest('[data-day]');
     if (day) { calDay = calDay === day.dataset.day ? null : day.dataset.day; return renderShifts(); }
     if (e.target.closest('[data-clear]')) { calDay = null; return renderShifts(); }
+    const f = e.target.closest('[data-f]');
+    if (f) { shiftF.has(f.dataset.f) ? shiftF.delete(f.dataset.f) : shiftF.add(f.dataset.f); f.classList.toggle('on'); $('#shift-list').innerHTML = shiftListHtml(); return; }
+    if (e.target.closest('[data-fclear]')) { shiftQ = ''; shiftF.clear(); calDay = null; return renderShifts(); }
     const ad = e.target.closest('[data-addday]');
     if (ad) { e.preventDefault(); pendingDate = ad.dataset.addday; go('#/add'); }
   };
 }
 let pendingDate = null;
 let pendingTemplate = null;
+
+// ---------- search & filters ----------
+let shiftQ = '';
+const shiftF = new Set();
+function shiftFacets() {
+  const out = [];
+  if (shifts.some((s) => s.buyout)) out.push({ k: 'buyout', label: 'Buyouts', test: (s) => s.buyout });
+  if (shifts.some((s) => s.buyout && s.buyoutPay == null)) out.push({ k: 'pending', label: 'Awaiting paycheck', test: (s) => s.buyout && s.buyoutPay == null });
+  const count = (key) => { const m = new Map(); for (const s of shifts) if (s[key]) m.set(s[key], (m.get(s[key]) || 0) + 1); return [...m.keys()].sort((a, b) => m.get(b) - m.get(a)); };
+  const secs = count('section'), types = count('type');
+  if (secs.length > 1) for (const v of secs.slice(0, 6)) out.push({ k: 'sec:' + v, label: v, test: (s) => s.section === v, group: 'sec' });
+  if (types.length > 1) for (const v of types) out.push({ k: 'type:' + v, label: v, test: (s) => s.type === v, group: 'type' });
+  if (shifts.some((s) => shiftPhotos(s).length)) out.push({ k: 'photos', label: 'Has photos', test: (s) => shiftPhotos(s).length > 0 });
+  if (shifts.some((s) => s.notes)) out.push({ k: 'notes', label: 'Has notes', test: (s) => !!s.notes });
+  return out;
+}
+function searchText(s) {
+  const d = parseD(s.date);
+  return [s.date, MONTHS[d.getMonth()], MONTHS[d.getMonth()].slice(0, 3), String(d.getFullYear()), DOW[d.getDay()], s.section, s.type, s.notes,
+    s.buyout ? 'buyout' : ''].filter(Boolean).join(' ').toLowerCase();
+}
+function filteredShifts() {
+  const facets = shiftFacets().filter((f) => shiftF.has(f.k));
+  // Chips in the same group (two sections) mean either one; different kinds must all match.
+  const groups = new Map();
+  for (const f of facets) { const g = f.group || f.k; (groups.get(g) || groups.set(g, []).get(g)).push(f.test); }
+  const words = shiftQ.toLowerCase().split(/\s+/).filter(Boolean);
+  return sorted().filter((s) => (calDay ? s.date === calDay : true)
+    && [...groups.values()].every((tests) => tests.some((t) => t(s)))
+    && (!words.length || ((txt) => words.every((w) => txt.includes(w)))(searchText(s))));
+}
+function shiftListHtml() {
+  const list = filteredShifts();
+  const filtering = !!(shiftQ.trim() || shiftF.size);
+  const groups = [];
+  for (const s of list) {
+    const w = weekStartOf(s.date);
+    let g = groups[groups.length - 1];
+    if (!g || g.w !== w) groups.push(g = { w, items: [] });
+    g.items.push(s);
+  }
+  const all = summarize(list);
+  const bar = filtering || calDay ? `<div class="filter-chip">${calDay && !filtering ? `Showing ${fmtDate(calDay)}` : `${nShifts(all.n)} · ${usd(all.pay)} · ${all.hours ? usd(all.perHour) + '/hr' : hrs(all.hours)}`}
+    <button data-${filtering ? 'fclear' : 'clear'}>Clear ✕</button></div>` : '';
+  if (!groups.length) return bar + (filtering
+    ? `<div class="empty-state"><p>No shifts match.</p></div>`
+    : `<div class="empty-state"><p>${calDay ? 'No shift on this day.' : 'No shifts logged yet.'}</p><a class="btn" href="#/add" ${calDay ? `data-addday="${calDay}"` : ''}>Log a shift</a></div>`);
+  return bar + groups.map((g) => {
+    const s = summarize(g.items);
+    return `<section class="card">
+      <div class="card-h"><h2>Week of ${fmtShort(g.w)}</h2><span class="money">${usd(s.pay)}</span></div>
+      <div class="muted small wk-meta">${usd(s.net)} tips · ${hrs(s.hours)} · ${s.hours ? usd(s.perHour) + '/hr' : ''}</div>
+      <div class="list">${g.items.map(shiftRow).join('')}</div>
+    </section>`;
+  }).join('');
+}
 
 // ---------- ADD / EDIT ----------
 function newShift() {
@@ -381,11 +441,14 @@ function renderEdit(id) {
     const stash = readDraft();
     if (stash) { draft = stash; restored = true; } else draft = newShift();
   }
+  if (quickFiles && !existing) { draft = newShift(); restored = false; } // quick-log starts fresh
   draft.photos = shiftPhotos(draft).map((p) => ({ ...p })).filter((p) => existing || !p.unsaved);
   pending.clear(); removed.clear();
   dirty = restored; editingId = existing?.id || null;
   drawEdit(existing, null, restored);
+  if (quickFiles && !existing) { const f = quickFiles; quickFiles = null; runScan(null, f); }
 }
+let quickFiles = null; // receipt photos picked from the Home quick-log card
 
 function stashDraft() {
   if (!draft || draft.id) return; // only brand-new shifts are stashed
@@ -901,6 +964,7 @@ function renderInsights() {
     </section>
     ${bestShift ? `<section class="card"><h3>Best shift</h3><div class="list">${shiftRow(bestShift)}</div></section>` : ''}
     `}
+    ${paycheckInsights(t)}
   `;
   view.onclick = (e) => {
     const b = e.target.closest('[data-range]');
@@ -953,18 +1017,32 @@ function renderSettings() {
     </form>
 
     <section class="card">
+      <h3>App lock</h3>
+      <label class="switch-row" style="border-top:0;margin-top:0;padding-top:0"><div class="grow"><b>Passcode</b><span>Ask for a 4-digit passcode when Tippage opens</span></div>
+        <span class="tog"><input type="checkbox" id="lock-on" ${st.lock ? 'checked' : ''}><span></span></span></label>
+      <div id="lock-more" ${st.lock ? '' : 'hidden'}>
+        <label class="switch-row" id="faceid-row" hidden><div class="grow"><b>Face ID</b><span>Unlock with Face ID; the passcode still works</span></div>
+          <span class="tog"><input type="checkbox" id="faceid-on" ${st.lock?.faceId ? 'checked' : ''}><span></span></span></label>
+        <label class="field" style="margin-top:12px"><span>Lock again after</span><select id="lock-after">${[[0, 'Every time you leave'], [1, '1 minute away'], [5, '5 minutes away'], [15, '15 minutes away']].map(([v, l]) => `<option value="${v}" ${(st.lockAfter ?? 5) === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+        <button type="button" class="btn ghost sm wide" data-chpin>Change passcode</button>
+      </div>
+    </section>
+
+    <section class="card">
       <h3>Your data</h3>
       <p class="fine">Everything stays on this iPhone. Back up now and then (save to Files or iCloud Drive).</p>
       <div class="two">
         <button class="btn ghost sm" data-csv>Export CSV</button>
-        <button class="btn ghost sm" data-backup>Back up (JSON)</button>
+        <button class="btn ghost sm" data-backup>Back up everything</button>
       </div>
-      <label class="btn ghost sm wide">Restore from backup<input type="file" accept="application/json,.json" id="restore" hidden></label>
+      <p class="fine" id="backup-line">${backupAgeLine()}</p>
+      <label class="btn ghost sm wide">Restore from backup<input type="file" accept=".zip,application/zip,application/json,.json" id="restore" hidden></label>
       <button class="btn danger sm wide" data-wipe>Erase all data</button>
     </section>
     <p class="fine center" id="storage">Tippage · ${shifts.length} shifts stored</p>
   `;
   storageLine();
+  wireLockSettings();
 
   const sf = $('#sf');
   const commit = () => {
@@ -999,7 +1077,7 @@ function renderSettings() {
     if (rm) { rm.closest('.rule').remove(); commit(); toast('Rule removed'); }
     if (e.target.closest('[data-resetrules]')) { settings.tipOuts = DEFAULT_SETTINGS.tipOuts; saveSettings(settings); renderSettings(); toast('Rules reset'); }
     if (e.target.closest('[data-csv]')) exportCSV();
-    if (e.target.closest('[data-backup]')) exportJSON();
+    if (e.target.closest('[data-backup]')) backupNow();
     if (e.target.closest('[data-wipe]')) {
       if (confirm('Erase ALL shifts and settings? Back up first!') && confirm('Really erase everything?')) {
         for (const s of shifts) for (const p of shiftPhotos(s)) { try { await delPhoto(p.key); } catch {} }
@@ -1008,24 +1086,7 @@ function renderSettings() {
       }
     }
   };
-  $('#restore').onchange = async (e) => {
-    const file = e.target.files[0]; if (!file) return;
-    try {
-      const data = JSON.parse(await file.text());
-      if (!Array.isArray(data.shifts)) throw new Error('bad');
-      if (!confirm(`Restore ${data.shifts.length} shifts? Shifts with matching IDs will be replaced.`)) return;
-      const map = new Map(shifts.map((s) => [s.id, s]));
-      for (const s of data.shifts) map.set(s.id, { ...s, hasPhoto: false, photos: [] });
-      shifts = [...map.values()]; saveShifts(shifts);
-      if (data.settings) { settings = { ...DEFAULT_SETTINGS, ...data.settings }; saveSettings(settings); }
-      if (Array.isArray(data.stubs)) {
-        const sm = new Map(stubs.map((x) => [x.id, x]));
-        for (const x of data.stubs) sm.set(x.id, { ...x, fileKey: sm.get(x.id)?.fileKey || null });
-        stubs = [...sm.values()]; saveStubs(stubs);
-      }
-      toast('Restored'); renderSettings();
-    } catch { toast('That file isn’t a Tippage backup'); }
-  };
+  $('#restore').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) restoreFrom(f); };
 }
 
 async function storageLine() {
@@ -1072,9 +1133,6 @@ function exportCSV() {
   });
   const csv = [head, ...rows].map((row) => row.map((v) => { const x = String(v ?? ''); return /[",\n]/.test(x) ? `"${x.replace(/"/g, '""')}"` : x; }).join(',')).join('\n');
   download(`tippage-${today()}.csv`, csv, 'text/csv');
-}
-function exportJSON() {
-  download(`tippage-backup-${today()}.json`, JSON.stringify({ app: 'tippage', version: 1, exported: new Date().toISOString(), settings, shifts, stubs }, null, 2), 'application/json');
 }
 
 // ---------- toast ----------
@@ -1168,11 +1226,13 @@ function ctaCard() {
   const h = new Date().getHours();
   const day = h < 5 ? addDays(today(), -1) : today();
   if ((h < 15 && h >= 5) || shifts.some((s) => s.date === day)) return '';
-  return `<a class="card cta" href="#/add">
+  // A label, so one tap opens the camera; the photos then go straight into a new shift's scan.
+  return `<label class="card cta quick-cta">
     <div class="cta-i">${ICON.camera}</div>
-    <div class="grow"><b>Log ${h < 5 ? 'last night’s' : 'tonight’s'} shift</b><span>Scan your receipt and it’s done in seconds</span></div>
+    <div class="grow"><b>Log ${h < 5 ? 'last night’s' : 'tonight’s'} shift</b><span>Tap to photograph your receipt. It fills in by itself</span></div>
     <span class="chev">›</span>
-  </a>`;
+    <input type="file" accept="image/*" multiple data-quickscan hidden>
+  </label>`;
 }
 
 // ---------- icons ----------
@@ -1183,6 +1243,7 @@ const ICON = {
   edit: '<svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
   share: '<svg viewBox="0 0 24 24"><path d="M12 3v12M8 7l4-4 4 4"/><path d="M5 11v8a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-8"/></svg>',
   wallet: '<svg viewBox="0 0 24 24"><path d="M20 7V5a2 2 0 0 0-2-2H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H5a2 2 0 0 1-2-2V5"/><path d="M17 14h.01"/></svg>',
+  search: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
   camera: '<svg viewBox="0 0 24 24"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>',
 };
 
@@ -1217,14 +1278,22 @@ function stubRow(st, facts) {
   </a>`;
 }
 
+let payF = '', payQ = '';
+function stubSearch(st) {
+  return [st.payDate, st.start, st.end].filter(Boolean).flatMap((d) => { const x = parseD(d); return [d, MONTHS[x.getMonth()], MONTHS[x.getMonth()].slice(0, 3), String(x.getFullYear())]; })
+    .concat((st.otherPay || 0) > 0 ? ['buyout'] : []).join(' ').toLowerCase();
+}
 function renderPaychecks() {
   const facts = shiftFacts();
   const list = sortedStubs();
   const yr = today().slice(0, 4);
   const thisYear = list.filter((s) => (s.payDate || '').startsWith(yr));
   const sum = (l, k) => l.reduce((a, s) => a + (s[k] || 0), 0);
+  const pf = { off: (s) => stubCheck(s, facts).status === 'off', other: (s) => (s.otherPay || 0) > 0, ot: (s) => (s.otHours || 0) > 0 };
+  const chipsP = [['off', 'To check'], ['other', 'With buyout'], ['ot', 'Overtime']].filter(([k]) => list.some(pf[k]));
+  const shown = list.filter((s) => (!payF || !pf[payF] || pf[payF](s)) && (!payQ || stubSearch(s).includes(payQ.toLowerCase())));
   const byYear = [];
-  for (const st of list) {
+  for (const st of shown) {
     const y = (st.payDate || '????').slice(0, 4);
     let g = byYear[byYear.length - 1];
     if (!g || g.y !== y) byYear.push(g = { y, items: [] });
@@ -1253,6 +1322,16 @@ function renderPaychecks() {
         <div class="hero-s">${usd(sum(thisYear, 'gross'))} gross · ${usd(sum(thisYear, 'cardTips') + sum(thisYear, 'grat'))} tips paid · ${thisYear.length} paycheck${thisYear.length === 1 ? '' : 's'}</div>
         ${flagged ? `<div class="pill down">! ${flagged} paycheck${flagged === 1 ? '' : 's'} to check</div>` : ''}
       </section>
+      <a class="card cta" href="#/taxes">
+        <div class="cta-i">%</div>
+        <div class="grow"><b>Taxes ${yr}</b><span>${(() => { const t = taxYear(stubs, { year: yr, filing: settings.filing || 'single', today: today() }); return t.ytd.n ? `W-2 so far · estimated ${t.refund >= 0 ? 'refund' : 'owe'} ${usd0(Math.abs(t.refund))}` : 'W-2 preview and refund estimate'; })()}</span></div>
+        <span class="chev">›</span></a>
+      ${list.length > 3 ? `<div class="search">
+        <label class="search-in">${ICON.search}<input type="search" id="pq" placeholder="Search month or year…" value="${esc(payQ)}" autocomplete="off" enterkeyhint="search"></label>
+        ${chipsP.length ? `<div class="chips fchips">${chipsP.map(([k, l]) => `<button type="button" class="chip sm ${payF === k ? 'on' : ''}" data-pf="${k}">${l}</button>`).join('')}</div>` : ''}
+      </div>` : ''}
+      ${payF || payQ ? `<div class="filter-chip">${shown.length} paycheck${shown.length === 1 ? '' : 's'} · ${usd(sum(shown, 'net'))} net <button data-pclear>Clear ✕</button></div>` : ''}
+      ${!shown.length ? '<div class="empty-state"><p>No paychecks match.</p></div>' : ''}
       ${byYear.map((g) => `<section class="card">
         <div class="card-h"><h2>${g.y}</h2><span class="money">${usd(sum(g.items, 'net'))}</span></div>
         <div class="list">${g.items.map((s) => stubRow(s, facts)).join('')}</div>
@@ -1269,8 +1348,16 @@ function renderPaychecks() {
   `;
   view.onclick = (e) => {
     const tb = e.target.closest('[data-tab]');
-    if (tb) { shiftsTab = tb.dataset.tab; scrollMem.shifts = 0; renderShifts(); window.scrollTo(0, 0); }
+    if (tb) { shiftsTab = tb.dataset.tab; scrollMem.shifts = 0; renderShifts(); window.scrollTo(0, 0); return; }
+    const c = e.target.closest('[data-pf]');
+    if (c) { payF = payF === c.dataset.pf ? '' : c.dataset.pf; return renderPaychecks(); }
+    if (e.target.closest('[data-pclear]')) { payF = ''; payQ = ''; renderPaychecks(); }
   };
+  const pq = $('#pq');
+  if (pq) {
+    let tm;
+    pq.oninput = () => { clearTimeout(tm); tm = setTimeout(() => { payQ = pq.value.trim(); const pos = pq.selectionStart; renderPaychecks(); const n = $('#pq'); n.focus(); n.setSelectionRange(pos, pos); }, 250); };
+  }
   view.querySelectorAll('#stub-in, #stub-in2').forEach((inp) => { inp.onchange = (e) => startImport([...e.target.files]); });
 }
 
@@ -1722,6 +1809,7 @@ function renderPayEstimate(ws) {
       <div class="hero-s">${usd(est.gross)} gross − ${usd(est.totalDed)} deductions · ${nShifts(w.list.length)} · ${hrs(earn.hours)}</div>
       ${st ? `<div class="pill ${Math.abs(st.net - est.net) <= 100 ? 'up' : 'down'}">Paystub: ${usd(st.net)}${Math.abs(st.net - est.net) <= 100 ? ' ✓' : ` (${st.net > est.net ? '+' : '−'}${usd(Math.abs(st.net - est.net))})`}</div>` : ''}
     </section>
+    ${Number(w.payDate.slice(0, 4)) > RATES_YEAR ? `<p class="banner">Estimated with ${RATES_YEAR} tax rates. ${w.payDate.slice(0, 4)} rates may differ a little.</p>` : ''}
     ${earn.pendingBuyouts ? `<p class="banner">Buyout pay isn’t included yet. It’ll be on this paycheck as Other earnings, split by hours.</p>` : ''}
     ${!w.list.length ? '<section class="card"><p class="fine">No shifts logged this week.</p></section>' : ''}
 
@@ -1765,7 +1853,9 @@ function deductionsCheck(st) {
   const est = estimatePaycheck({ wages: st.regPay + st.otPay, hours: st.regHours + st.otHours, ccTips: st.cardTips, servfee: st.grat, other: st.otherPay + st.cashTips }, payOpts());
   const rows = est.lines.filter((l) => st.ded[l.key] != null).map((l) => ({ ...l, actual: st.ded[l.key], ok: Math.abs(st.ded[l.key] - l.amount) <= 2 }));
   const off = rows.filter((r) => !r.ok);
+  const newYear = Number((st.payDate || '').slice(0, 4)) > RATES_YEAR;
   return `<section class="card">
+    ${newYear ? `<p class="banner">These are ${RATES_YEAR} rates. Paystubs from ${st.payDate.slice(0, 4)} may be off by a little until the new year’s rates are added.</p>` : ''}
     <div class="card-h"><h2>Deductions check</h2><span class="badge ${off.length ? 'bad' : 'ok'}">${off.length ? `${off.length} off` : '✓ All correct'}</span></div>
     <div class="tbl cmp">
       <div class="tr th"><span></span><span>Should be</span><span>Paystub</span><span>Diff</span></div>
@@ -1775,14 +1865,277 @@ function deductionsCheck(st) {
   </section>`;
 }
 
+
+// ---------- BACKUP ----------
+const K_BACKUP = 'tippage.lastBackup';
+const lastBackup = () => Number(localStorage.getItem(K_BACKUP) || 0);
+function backupAgeLine() {
+  const t = lastBackup();
+  if (!t) return 'Never backed up. A backup is one zip with every shift, paycheck, photo and paystub. Save it to iCloud Drive.';
+  const days = Math.floor((Date.now() - t) / 864e5);
+  return `Last backup ${days === 0 ? 'today' : days === 1 ? 'yesterday' : days + ' days ago'}. Saves every shift, paycheck, photo and paystub in one zip.`;
+}
+function allFileKeys() {
+  return [...new Set([...shifts.flatMap(shiftPhotos).map((p) => p.key), ...stubs.map((s) => s.fileKey).filter(Boolean)])];
+}
+/** Build the zip, then ask to save it. Sharing has to start from a tap, hence the second step. */
+async function backupNow() {
+  const keys = allFileKeys();
+  toast(`Preparing backup…`, { ms: 60000 });
+  let blob;
+  try {
+    const { makeBackup } = await import('./backup.js');
+    blob = await makeBackup({ settings, shifts, stubs }, keys, getPhoto, (i, n) => { const el = $('#toast span'); if (el) el.textContent = `Preparing backup… ${i} of ${n} files`; });
+  } catch { return toast('Couldn’t build the backup'); }
+  $('#toast').classList.remove('show');
+  const name = `tippage-backup-${today()}.zip`;
+  const file = new File([blob], name, { type: 'application/zip' });
+  const done = () => { localStorage.setItem(K_BACKUP, String(Date.now())); const l = $('#backup-line'); if (l) l.textContent = backupAgeLine(); document.querySelector('.backup-card')?.remove(); };
+  sheet({
+    title: 'Backup ready',
+    message: `${nShifts(shifts.length)}, ${stubs.length} paycheck${stubs.length === 1 ? '' : 's'} and ${keys.length} file${keys.length === 1 ? '' : 's'} · ${blob.size < 1e5 ? Math.max(1, Math.round(blob.size / 1e3)) + " KB" : (blob.size / 1e6).toFixed(1) + " MB"}. Choose “Save to Files”, then iCloud Drive.`,
+    actions: [
+      { label: 'Save backup', style: 'primary', run: () => {
+        if (navigator.canShare?.({ files: [file] })) navigator.share({ files: [file] }).then(done).catch(() => {});
+        else { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click(); done(); }
+      } },
+      { label: 'Not now' },
+    ],
+  });
+}
+async function restoreFrom(file) {
+  let b;
+  try {
+    const { readBackup } = await import('./backup.js');
+    b = await readBackup(file);
+    if (b.data.app !== 'tippage' && !Array.isArray(b.data.shifts)) throw new Error('bad');
+  } catch { return toast('That file isn’t a Tippage backup'); }
+  const d = b.data;
+  const nS = (d.shifts || []).length, nP = (d.stubs || []).length;
+  sheet({
+    title: 'Restore this backup?',
+    message: `From ${d.exported ? fmtDate(d.exported.slice(0, 10)) + ', ' + d.exported.slice(0, 4) : 'an older version'}: ${nShifts(nS)}, ${nP} paycheck${nP === 1 ? '' : 's'}, ${b.files.size} file${b.files.size === 1 ? '' : 's'}. Anything already here with the same ID is replaced; nothing else is deleted.`,
+    actions: [
+      { label: 'Restore', style: 'primary', run: async () => {
+        for (const [k, blob] of b.files) { try { await putPhoto(k, blob); } catch {} }
+        const keep = (s) => (b.files.size ? s : { ...s, photos: [], hasPhoto: false }); // old JSON backups had no photos
+        const map = new Map(shifts.map((s) => [s.id, s]));
+        for (const s of d.shifts || []) map.set(s.id, keep(s));
+        shifts = [...map.values()]; saveShifts(shifts);
+        const sm = new Map(stubs.map((x) => [x.id, x]));
+        for (const x of d.stubs || []) sm.set(x.id, b.files.has(x.fileKey) ? x : { ...x, fileKey: sm.get(x.id)?.fileKey || null });
+        stubs = [...sm.values()]; saveStubs(stubs);
+        if (d.settings) { settings = { ...DEFAULT_SETTINGS, ...d.settings }; saveSettings(settings); }
+        requestPersistence();
+        toast(`Restored ${nShifts(nS)} and ${nP} paycheck${nP === 1 ? '' : 's'}`);
+        render();
+      } },
+      { label: 'Cancel' },
+    ],
+  });
+}
+/** Home: nudge once there's something worth keeping and no backup in 30 days. */
+function backupCard() {
+  if (!shifts.length && !stubs.length) return '';
+  const t = lastBackup();
+  const oldest = Math.min(...shifts.map((s) => s.created || Date.now()), ...stubs.map((s) => Date.parse(s.added) || Date.now()));
+  const due = t ? Date.now() - t > 30 * 864e5 : Date.now() - oldest > 7 * 864e5 || shifts.length + stubs.length >= 10;
+  if (!due) return '';
+  return `<section class="card backup-card banner-card">
+    <div class="grow"><b>${t ? 'Time for a backup' : 'Back up your data'}</b><span>${t ? `Last one ${Math.floor((Date.now() - t) / 864e5)} days ago.` : 'Everything lives only on this phone.'} One zip to iCloud Drive keeps it safe.</span></div>
+    <button class="btn sm" data-backupnow>Back up</button></section>`;
+}
+
+
+// ---------- TAXES ----------
+function renderTaxes(yr) {
+  const years = [...new Set(stubs.map((s) => (s.payDate || '').slice(0, 4)).filter(Boolean))].sort().reverse();
+  const year = yr && /^\d{4}$/.test(yr) ? yr : years.includes(today().slice(0, 4)) ? today().slice(0, 4) : years[0] || today().slice(0, 4);
+  const y = taxYear(stubs, { year, filing: settings.filing || 'single', today: today() });
+  const kv = (rows) => rows.filter(Boolean).map(([k, v, cls = '']) => `<div class="kv ${cls}"><span>${k}</span><b>${v}</b></div>`).join('');
+  const done = today().slice(0, 4) > year;
+  const FIL = { single: 'Single', married: 'Married filing jointly', hoh: 'Head of household' }[settings.filing || 'single'];
+  view.innerHTML = `
+    ${header('Taxes', `${year} · from your paystubs`)}
+    ${years.length > 1 ? `<div class="seg">${years.slice(0, 4).map((x) => `<button class="${x === year ? 'on' : ''}" data-year="${x}">${x}</button>`).join('')}</div>` : ''}
+    ${!y.ytd.n ? `<section class="card first"><img class="logo-empty" src="icons/logo.jpg" alt=""><h2>No paystubs for ${year}</h2>
+      <p class="muted">Import your paystubs and this page shows your W-2 so far, your No Tax on Tips deduction, and an estimated refund.</p>
+      <a class="btn wide" href="#/paychecks">Go to Paychecks</a></section>` : `
+    <section class="hero card">
+      <div class="hero-l">${y.refund >= 0 ? 'Estimated refund' : 'Estimated to owe'}${done ? '' : ' for ' + year}</div>
+      <div class="hero-v money" data-count="${Math.abs(y.refund)}">${usd(Math.abs(y.refund))}</div>
+      <div class="hero-s">${usd(y.proj.fed)} withheld − ${usd(y.tax)} tax${y.proj.remaining ? ` · includes ${y.proj.remaining} more payday${y.proj.remaining === 1 ? '' : 's'} at your recent pace` : ''}</div>
+      ${y.tipsSaving > 0 ? `<div class="pill up">No Tax on Tips saves you ${usd(y.tipsSaving)}</div>` : ''}
+    </section>
+
+    <section class="card">
+      <div class="card-h"><h2>W-2 so far</h2><span class="muted">${y.ytd.n} paycheck${y.ytd.n === 1 ? '' : 's'}</span></div>
+      ${kv([
+        ['Box 1 · Wages, tips, other pay', usd(y.ytd.gross)],
+        ['Box 2 · Federal income tax withheld', usd(y.ytd.fed)],
+        ['Box 3 · Social Security wages', usd(y.ytd.gross)],
+        ['Box 4 · Social Security withheld', usd(y.ytd.ss)],
+        ['Box 5 · Medicare wages', usd(y.ytd.gross)],
+        ['Box 6 · Medicare withheld', usd(y.ytd.mc)],
+        ['Box 7 · Social Security tips', usd(y.ytd.tips)],
+      ])}
+      <p class="fine">Your real W-2 arrives by January 31. It may differ by small amounts. Washington has no state income tax.</p>
+    </section>
+
+    <section class="card">
+      <h3>No Tax on Tips</h3>
+      <div class="goal"><div class="goal-bar alt"><div style="width:${Math.min(100, (y.proj.tips / 2500000) * 100)}%"></div></div>
+        <div class="goal-t"><span>${usd0(y.ytd.tips)} qualified so far${y.proj.remaining ? ` · ≈ ${usd0(y.proj.tips)} by Dec 31` : ''}</span><span>$25,000 cap</span></div></div>
+      ${kv([
+        ['CC tips <em>qualify</em>', usd(y.ytd.tips)],
+        ['Service fee (auto grat) <em>doesn’t qualify</em>', usd(y.ytd.grat)],
+        y.ytd.other ? ['Buyouts <em>don’t qualify</em>', usd(y.ytd.other)] : null,
+      ])}
+      <p class="fine">Tips customers chose to leave can be deducted, up to $25,000 a year (2025–2028). Mandatory charges like auto-gratuity and buyout fees don’t count. You claim it on your tax return. Paycheck withholding doesn’t account for it, so the savings come back in your refund.</p>
+    </section>
+
+    <section class="card">
+      <h3>How the estimate works</h3>
+      ${kv([
+        [`Income${y.proj.remaining ? ' <em>projected</em>' : ''}`, usd(y.proj.gross)],
+        [`Standard deduction <em>${FIL}</em>`, '−' + usd(y.std)],
+        ['No Tax on Tips deduction', '−' + usd(y.tipsDed)],
+        ['Taxable income', usd(y.taxable), 'strong'],
+        ['Federal income tax', usd(y.tax)],
+        [`Withheld${y.proj.remaining ? ' <em>projected</em>' : ''}`, usd(y.proj.fed)],
+        [y.refund >= 0 ? 'Refund' : 'You’d owe', usd(Math.abs(y.refund)), 'total'],
+      ])}
+      <p class="fine">An estimate from your paystubs only, using 2026 IRS rules for ${FIL.toLowerCase()} (change in Me). Other income, credits or a spouse’s income change it. Not tax advice.</p>
+    </section>`}
+  `;
+  view.onclick = (e) => { const b = e.target.closest('[data-year]'); if (b) location.replace('#/taxes/' + b.dataset.year); };
+}
+
+
+/** Home: once paystubs from a new year arrive, say the built-in rates are last year's. */
+function ratesCard() {
+  const yr = Math.max(0, ...stubs.map((s) => Number((s.payDate || '').slice(0, 4)) || 0), Number(today().slice(0, 4)) >= RATES_YEAR + 1 && today().slice(5) >= '01-15' ? Number(today().slice(0, 4)) : 0);
+  if (yr <= RATES_YEAR || localStorage.getItem('tippage.ratesSeen') === String(yr)) return '';
+  return `<section class="card banner-card rates-card">
+    <div class="grow"><b>${yr} tax rates</b><span>Payroll rates change every January. Paycheck estimates and deduction checks use ${RATES_YEAR} rates, so they may be off by a little until updated.</span></div>
+    <button class="btn ghost sm" data-ratesok="${yr}">Got it</button></section>`;
+}
+
+
+/** Insights: what actually landed in the bank, from paystubs in the selected range. */
+function paycheckInsights(t) {
+  let from = '0000';
+  if (insightRange === 'ytd') from = t.slice(0, 4) + '-01-01';
+  else if (insightRange !== 'all') from = addDays(t, -Number(insightRange) + 1);
+  const list = sortedStubs().filter((s) => s.payDate && s.payDate >= from && s.payDate <= t);
+  if (!list.length) return stubs.length ? '' : `<section class="card"><h3>Paychecks</h3><p class="fine">Import your paystubs (Shifts → Paychecks) to see after-tax pay per hour, your take-home trend and your tax rate here.</p></section>`;
+  const sum = (k) => list.reduce((a, s) => a + (s[k] || 0), 0);
+  const hours = list.reduce((a, s) => a + (s.regHours || 0) + (s.otHours || 0), 0);
+  const net = sum('net'), gross = sum('gross');
+  const trend = sortedStubs().filter((s) => s.payDate && s.payDate <= t).slice(0, 12).reverse()
+    .map((s) => ({ label: fmtShort(s.payDate), value: s.net }));
+  const ranked = [...list].sort((a, b) => b.net - a.net);
+  const row = (s, tag) => `<a class="row" href="#/stub/${s.id}"><div class="date-chip"><span>${MONTHS[parseD(s.payDate).getMonth()]}</span><b>${parseD(s.payDate).getDate()}</b></div>
+    <div class="grow"><div class="t">${tag}</div><div class="m">${fmtRange(s.start, s.end)} · ${hrs((s.regHours || 0) + (s.otHours || 0))}</div></div>
+    <div class="right"><div class="t money">${usd(s.net)}</div><div class="m">${usd(s.gross)} gross</div></div></a>`;
+  return `
+    <h2 class="section-h">Paychecks</h2>
+    <div class="grid2">
+      ${stat('Take-home', usd0(net), `${list.length} paycheck${list.length === 1 ? '' : 's'}`)}
+      ${stat('After-tax hourly', hours ? usd(net / hours) : '—', 'net pay ÷ hours paid')}
+      ${stat('Avg paycheck', usd(net / list.length), `${usd0(gross / list.length)} gross`)}
+      ${stat('Taken out', gross ? pct((gross - net) / gross) : '—', `${usd0(gross - net)} taxes & premiums`)}
+    </div>
+    <section class="card">
+      <div class="card-h"><h2>Take-home trend</h2><span class="muted">last ${trend.length} paychecks</span></div>
+      ${barChart(trend, { highlightLast: true })}
+    </section>
+    ${list.length >= 2 ? `<section class="card"><h3>Best &amp; slowest weeks</h3><div class="list">${row(ranked[0], 'Best paycheck')}${row(ranked[ranked.length - 1], 'Slowest paycheck')}</div></section>` : ''}`;
+}
+
+
+// ---------- APP LOCK ----------
+let locked = false, hiddenAt = 0;
+async function showLock() {
+  if (!settings.lock || locked) return;
+  locked = true;
+  document.body.classList.add('locked');
+  const L = await import('./lock.js');
+  const face = settings.lock.faceId && await L.faceIdAvailable();
+  const tryFace = async () => { try { return await L.checkFaceId(settings.lock.faceId); } catch { return false; } };
+  await L.keypad({
+    mode: 'unlock', lock: settings.lock,
+    onFaceId: face ? tryFace : null,
+    onForgot: () => sheet({
+      title: 'Forgot your passcode?',
+      message: 'Tippage keeps everything on this phone with no account, so the passcode can’t be recovered. You can erase Tippage and start over, then restore your latest backup.',
+      actions: [{ label: 'Erase everything', style: 'danger', run: () => sheet({ title: 'Erase all shifts, paychecks and photos?', message: 'This can’t be undone.', actions: [{ label: 'Erase', style: 'danger', run: async () => { await eraseAll(); location.reload(); } }, { label: 'Cancel' }] }) }, { label: 'Cancel' }],
+    }),
+  });
+  locked = false;
+  document.body.classList.remove('locked');
+}
+async function eraseAll() {
+  for (const k of allFileKeys()) { try { await delPhoto(k); } catch {} }
+  localStorage.clear();
+}
+document.addEventListener('visibilitychange', () => {
+  if (!settings.lock) return;
+  if (document.hidden) { hiddenAt = Date.now(); if ((settings.lockAfter ?? 5) === 0) document.body.classList.add('locked'); }
+  else if (hiddenAt && Date.now() - hiddenAt >= (settings.lockAfter ?? 5) * 60000) showLock();
+  else document.body.classList.remove('locked');
+});
+
+function wireLockSettings() {
+  const on = $('#lock-on'), more = $('#lock-more'), face = $('#faceid-on');
+  import('./lock.js').then(async (L) => { if (await L.faceIdAvailable()) $('#faceid-row') && ($('#faceid-row').hidden = false); });
+  const save = (lock) => { settings = { ...settings, lock }; saveSettings(settings); };
+  on.onchange = async () => {
+    const L = await import('./lock.js');
+    if (on.checked) {
+      const pin = await L.keypad({ mode: 'set', onCancel: () => {} });
+      if (!pin) { on.checked = false; return; }
+      save(await L.newLock(pin));
+      more.hidden = false; toast('Passcode on');
+    } else {
+      const ok = await L.keypad({ mode: 'unlock', lock: settings.lock, title: 'Enter passcode to turn it off', onCancel: () => {} });
+      if (!ok) { on.checked = true; return; }
+      save(null); more.hidden = true; toast('Passcode off');
+    }
+  };
+  face.onchange = async () => {
+    const L = await import('./lock.js');
+    if (face.checked) {
+      try { save({ ...settings.lock, faceId: await L.registerFaceId() }); toast('Face ID on'); }
+      catch { face.checked = false; toast('Face ID couldn’t be set up'); }
+    } else { save({ ...settings.lock, faceId: null }); toast('Face ID off'); }
+  };
+  $('#lock-after').onchange = (e) => { settings = { ...settings, lockAfter: Number(e.target.value) }; saveSettings(settings); toast('Saved'); };
+  view.querySelector('[data-chpin]').onclick = async () => {
+    const L = await import('./lock.js');
+    const ok = await L.keypad({ mode: 'unlock', lock: settings.lock, title: 'Enter current passcode', onCancel: () => {} });
+    if (!ok) return;
+    const pin = await L.keypad({ mode: 'set', title: 'Choose a new passcode', onCancel: () => {} });
+    if (pin) { const n = await L.newLock(pin); save({ ...n, faceId: settings.lock.faceId }); toast('Passcode changed'); }
+  };
+}
+
 // ---------- boot ----------
+document.addEventListener('change', (e) => {
+  if (e.target.matches('[data-quickscan]') && e.target.files.length) { quickFiles = [...e.target.files]; go('#/add'); }
+});
 document.addEventListener('click', (e) => {
+  if (e.target.closest('[data-backupnow]')) backupNow();
+  const ro = e.target.closest('[data-ratesok]');
+  if (ro) { localStorage.setItem('tippage.ratesSeen', ro.dataset.ratesok); ro.closest('.card').remove(); }
   if (e.target.closest('[data-nohint]')) {
     localStorage.setItem('tippage.installHint', 'no');
     e.target.closest('.install')?.remove();
   }
 });
+if (settings.lock) document.body.classList.add('locked');
 render();
+showLock();
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   // When a new version installs, reload, but never while a shift form is open.
   const hadController = !!navigator.serviceWorker.controller;

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { fedWithholding, estimatePaycheck, earningsFromShifts } from '../js/payroll.js';
+import { fedWithholding, estimatePaycheck, earningsFromShifts, taxYear, incomeTax } from '../js/payroll.js';
 import { wagesWithOT, parsePaystub } from '../js/paystub-parse.js';
 
 let n = 0;
@@ -48,6 +48,27 @@ CC TIPS                300.00   900.00   WA CARES  0.99   5.00
       471.30   2000.00        59.78`);
   assert.deepEqual(stub.ded, { pfml: 138, cares: 99, li: 136, ss: 2922, mc: 683, fed: 2000 });
   assert.equal(stub.cardTips, 30000);
+});
+
+t('tax year: totals, projection, tips deduction, refund', () => {
+  const stub = (payDate, gross, cardTips, grat, fed) => ({ payDate, gross, cardTips, grat, cashTips: 0, otherPay: 0, regPay: gross - cardTips - grat, regHours: 15, ded: { fed, ss: Math.round(gross * 0.062), mc: Math.round(gross * 0.0145) } });
+  // weekly paychecks Tuesdays from Nov 3; last on Dec 15 → Dec 22 and Dec 29 still to come
+  const list = ['2026-11-03', '2026-11-10', '2026-11-17', '2026-11-24', '2026-12-01', '2026-12-08', '2026-12-15'].map((d) => stub(d, 100000, 50000, 10000, 9792));
+  const y = taxYear(list, { year: 2026, today: '2026-12-19' });
+  assert.equal(y.ytd.n, 7);
+  assert.equal(y.ytd.gross, 700000);
+  assert.equal(y.ytd.tips, 350000); // service charges are not tips
+  assert.equal(y.proj.remaining, 2);
+  assert.equal(y.proj.gross, 900000);
+  assert.equal(y.tax, 0); // $9,000 is under the standard deduction
+  assert.equal(y.refund, 9 * 9792);
+  // a full year at $1,000/wk: 52,000 − 16,100 − 25,000 cap … tips 26,000 → capped
+  const full = Array.from({ length: 52 }, (_, i) => stub(new Date(Date.UTC(2026, 0, 6 + 7 * i)).toISOString().slice(0, 10), 100000, 50000, 10000, 9792));
+  const fy = taxYear(full, { year: 2026, today: '2027-01-05' });
+  assert.equal(fy.tipsDed, 2500000);
+  assert.equal(fy.tax, Math.round(incomeTax(52000 - 16100 - 25000) * 100));
+  assert.equal(fy.refund, 52 * 9792 - fy.tax);
+  assert.ok(fy.tipsSaving > 0);
 });
 
 console.log(`\n${n} passed`);

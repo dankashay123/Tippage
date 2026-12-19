@@ -74,3 +74,67 @@ export function earningsFromShifts(facts, { wagesWithOT, weekStartOf }) {
   servfee = Math.min(servfee, Math.max(0, kept));
   return { wages, hours, ccTips: kept - servfee, servfee, other, pendingBuyouts: pending };
 }
+
+// ---------- tax year ----------
+export const RATES_YEAR = 2026;
+export const STD_2026 = { single: 16100, married: 32200, hoh: 24150 };
+const TIPS_CAP = 25000;                                 // "no tax on tips" deduction cap (2025–2028)
+const TIPS_PHASEOUT = { single: 150000, married: 300000, hoh: 150000 }; // $100 less per $1,000 above
+
+/** Income tax on taxable income (dollars) with the 2026 brackets. */
+export function incomeTax(taxable, filing = 'single') {
+  const t = FED_2026[filing] || FED_2026.single;
+  let tax = 0, lo = 0;
+  for (const [hi, rate] of t.brackets) {
+    if (taxable > lo) tax += (Math.min(taxable, hi) - lo) * rate;
+    lo = hi;
+  }
+  return tax;
+}
+
+/**
+ * Year summary from that year's paystubs (by pay date), plus a projection to Dec 31.
+ * Money in cents. `today` is 'YYYY-MM-DD'.
+ */
+export function taxYear(stubs, { year, filing = 'single', today }) {
+  const list = stubs.filter((s) => (s.payDate || '').startsWith(String(year))).sort((a, b) => a.payDate.localeCompare(b.payDate));
+  const sum = (f) => list.reduce((a, s) => a + f(s), 0);
+  const d = (k) => (s) => s.ded?.[k] || 0;
+  const ytd = {
+    n: list.length,
+    gross: sum((s) => s.gross || 0), net: sum((s) => s.net || 0),
+    fed: sum(d('fed')), ss: sum(d('ss')), mc: sum(d('mc')), wa: sum(d('li')) + sum(d('cares')) + sum(d('pfml')),
+    tips: sum((s) => (s.cardTips || 0) + (s.cashTips || 0)), // tips reported to the employer
+    grat: sum((s) => s.grat || 0), other: sum((s) => s.otherPay || 0),
+    wages: sum((s) => (s.regPay || 0) + (s.otPay || 0)), hours: sum((s) => (s.regHours || 0) + (s.otHours || 0)),
+  };
+  // remaining paydays this year, at the pace of the last (up to) 8 paychecks
+  let remaining = 0;
+  const last = list[list.length - 1];
+  if (last) {
+    const step = list.length >= 2 ? Math.round((Date.parse(last.payDate) - Date.parse(list[list.length - 2].payDate)) / 864e5) || 7 : 7;
+    for (let t = Date.parse(last.payDate) + step * 864e5; t <= Date.parse(`${year}-12-31`); t += step * 864e5) remaining++;
+    if (today && today.slice(0, 4) > String(year)) remaining = 0; // year is over
+  }
+  const recent = list.slice(-8);
+  const avg = (f) => (recent.length ? recent.reduce((a, s) => a + f(s), 0) / recent.length : 0);
+  const proj = {
+    remaining,
+    gross: Math.round(ytd.gross + avg((s) => s.gross || 0) * remaining),
+    fed: Math.round(ytd.fed + avg(d('fed')) * remaining),
+    tips: Math.round(ytd.tips + avg((s) => (s.cardTips || 0) + (s.cashTips || 0)) * remaining),
+  };
+  const std = STD_2026[filing] || STD_2026.single;
+  const income = proj.gross / 100;
+  const over = Math.max(0, income - (TIPS_PHASEOUT[filing] || 150000));
+  const tipsDed = Math.max(0, Math.min(proj.tips / 100, TIPS_CAP) - Math.floor(over / 1000) * 100);
+  const taxable = Math.max(0, income - std - tipsDed);
+  const tax = Math.round(incomeTax(taxable, filing) * 100);
+  const taxNoTips = Math.round(incomeTax(Math.max(0, income - std), filing) * 100);
+  return {
+    list, ytd, proj,
+    std: std * 100, tipsDed: Math.round(tipsDed * 100), taxable: Math.round(taxable * 100),
+    tax, tipsSaving: taxNoTips - tax,
+    refund: proj.fed - tax, // + refund, − owe
+  };
+}
