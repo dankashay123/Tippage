@@ -16,6 +16,13 @@ const photoBlob = (key) => pending.get(key) || getPhoto(key);
 let calMonth = null;       // 'YYYY-MM' for shifts calendar
 let calDay = null;         // selected day filter
 let insightRange = '90';
+let dirty = false;          // unsaved edits in the open shift form
+let stashT;                 // pending draft autosave
+let editingId = null;       // id of the shift open in the form (null = new)
+let currentRoute = null;
+const scrollMem = {};       // route → scrollY, restored on Home/Shifts/Insights
+const K_DRAFT = 'tippage.draft.v1';
+const isStandalone = () => window.navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
 
 const $ = (s, el = document) => el.querySelector(s);
 const view = $('#view');
@@ -45,6 +52,8 @@ const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', '
 const dow = (s) => parseD(s).getDay();
 const weekStartOf = (s) => addDays(s, -((dow(s) - settings.weekStart + 7) % 7));
 const fmtDate = (s) => { const d = parseD(s); return `${DOW[d.getDay()]}, ${MONTHS[d.getMonth()]} ${d.getDate()}`; };
+const nShifts = (n) => `${n} shift${n === 1 ? '' : 's'}`;
+const relDate = (s) => { const t = today(); return s === t ? 'Today' : s === addDays(t, -1) ? 'Yesterday' : fmtDate(s); };
 const fmtShort = (s) => { const d = parseD(s); return `${d.getMonth() + 1}/${d.getDate()}`; };
 const fmtTime = (t) => {
   if (!t) return '';
@@ -78,9 +87,19 @@ function go(hash) { location.hash = hash; }
 window.addEventListener('hashchange', render);
 
 function render() {
-  const [, route, id] = (location.hash || '#/home').split('/');
+  const [, route = 'home', id] = (location.hash || '#/home').split('/');
+  if (currentRoute) scrollMem[currentRoute] = window.scrollY;
+  if (currentRoute === 'add' && route !== 'add' && dirty) stashDraft(); // leaving mid-entry: keep it
+  currentRoute = route;
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.route === route));
-  window.scrollTo(0, 0);
+  if (!settings.onboarded && !shifts.length && route === 'home') return renderWelcome();
+  renderRoute(route, id);
+  const keep = ['home', 'shifts', 'insights'].includes(route) ? scrollMem[route] || 0 : 0;
+  window.scrollTo(0, keep);
+  countUp();
+}
+
+function renderRoute(route, id) {
   switch (route) {
     case 'shifts': return renderShifts();
     case 'add': return renderEdit(null);
@@ -123,7 +142,7 @@ function shiftRow(sh) {
   const meta = [sh.section, sh.type, r.hours ? hrs(r.hours) : ''].filter(Boolean).join(' · ');
   return `<a class="row" href="#/shift/${sh.id}">
     <div class="date-chip"><span>${DOW[dow(sh.date)]}</span><b>${parseD(sh.date).getDate()}</b></div>
-    <div class="grow"><div class="t">${fmtDate(sh.date)}</div><div class="m">${esc(meta)}</div></div>
+    <div class="grow"><div class="t">${relDate(sh.date)}</div><div class="m">${esc(meta)}</div></div>
     <div class="right"><div class="t money">${usd(r.netTips)}</div><div class="m">${r.hours ? usd(r.effHourly) + '/hr' : usd0(r.totalSales) + ' sales'}</div></div>
   </a>`;
 }
@@ -144,7 +163,27 @@ function stat(label, value, sub = '') {
 }
 
 // ---------- HOME ----------
+function renderFirstRun() {
+  const t = today();
+  const hr = new Date().getHours();
+  const greet = hr < 12 ? 'Good morning' : hr < 17 ? 'Good afternoon' : 'Good evening';
+  view.innerHTML = `
+    ${header(settings.name ? `${greet}, ${esc(settings.name)}` : greet, '', `<a class="icon-btn" href="#/settings" aria-label="Settings">${ICON.gear}</a>`, `<img class="logo-sm" src="icons/icon-64.png" alt=""> ${fmtDate(t)}`)}
+    ${installCard()}
+    <section class="card hero first">
+      <h2 class="first-h">Let’s log your first shift</h2>
+      <ol class="steps">
+        <li><span>1</span><div><b>Scan your receipt</b><em>The Shift Review Summary. Numbers fill in for you.</em></div></li>
+        <li><span>2</span><div><b>Check the gold fields</b><em>Tip-outs and net tips are worked out automatically.</em></div></li>
+        <li><span>3</span><div><b>Save</b><em>Your week, month and hourly rate build from there.</em></div></li>
+      </ol>
+      <a class="btn wide" href="#/add">${ICON.camera} Log a shift</a>
+    </section>
+    <p class="fine center">Tip: add a photo of your checkout sheet too. It’s saved with the shift.</p>`;
+}
+
 function renderHome() {
+  if (!shifts.length) return renderFirstRun();
   const t = today();
   const ws = weekStartOf(t);
   const week = summarize(inRange(ws, addDays(ws, 6)));
@@ -172,21 +211,23 @@ function renderHome() {
   const cap = 2500000;
 
   view.innerHTML = `
-    ${header(hello, '', `<a class="icon-btn" href="#/settings" aria-label="Settings">${ICON.gear}</a>`, fmtDate(t))}
+    ${header(hello, '', `<a class="icon-btn" href="#/settings" aria-label="Settings">${ICON.gear}</a>`, `<img class="logo-sm" src="icons/icon-64.png" alt=""> ${fmtDate(t)}`)}
+    ${installCard()}
     <section class="hero card">
       <div class="hero-l">This pay week · ${fmtShort(ws)} – ${fmtShort(addDays(ws, 6))}</div>
-      <div class="hero-v money">${usd(week.pay)}</div>
-      <div class="hero-s">${usd(week.net)} tips${week.wages ? ` + ${usd(week.wages)} wages` : ''} · ${week.n} shift${week.n === 1 ? '' : 's'} · ${hrs(week.hours)}</div>
+      <div class="hero-v money" data-count="${week.pay}">${usd(week.pay)}</div>
+      <div class="hero-s">${usd(week.net)} tips${week.wages ? ` + ${usd(week.wages)} wages` : ''} · ${nShifts(week.n)} · ${hrs(week.hours)}</div>
       ${sparkline(daily, days.map((d) => DOW[dow(d)][0]), Math.max(0, days.indexOf(t)))}
       ${lastWeek.n ? `<div class="pill ${delta >= 0 ? 'up' : 'down'}">${delta >= 0 ? '▲' : '▼'} ${usd0(Math.abs(delta))} vs last week</div>` : ''}
       ${goal ? `<div class="goal"><div class="goal-bar"><div style="width:${goalPct * 100}%"></div></div>
         <div class="goal-t"><span>${pct(goalPct, 0)} of ${usd0(goal)} goal</span><span>${goal > week.pay ? usd0(goal - week.pay) + ' to go' : 'Goal hit 🎉'}</span></div></div>` : ''}
     </section>
 
+    ${ctaCard()}
     <div class="grid3">
       ${stat('Per hour', week.hours ? usd(week.perHour) : '—', 'this week')}
-      ${stat(MONTHS[parseD(t).getMonth()], usd0(month.pay), `${month.n} shifts`)}
-      ${stat(t.slice(0, 4), usd0(year.pay), `${year.n} shifts`)}
+      ${stat(MONTHS[parseD(t).getMonth()], usd0(month.pay), nShifts(month.n))}
+      ${stat(t.slice(0, 4), usd0(year.pay), nShifts(year.n))}
     </div>
 
     <section class="card">
@@ -197,7 +238,7 @@ function renderHome() {
     <section class="card">
       <div class="card-h"><h2>Recent shifts</h2><a href="#/shifts" class="link">See all</a></div>
       ${recent.length ? `<div class="list">${recent.map(shiftRow).join('')}</div>` :
-        `<div class="empty-state"><p>No shifts yet. Tap <b>+</b> after your next checkout and copy the numbers off your receipt.</p><a class="btn" href="#/add">Log a shift</a></div>`}
+        `<div class="empty-state"><img class="logo-empty" src="icons/logo.jpg" alt=""><p>No shifts yet. After your next checkout, tap <b>+</b> and scan your receipt.</p><a class="btn" href="#/add">${ICON.plus} Log a shift</a></div>`}
     </section>
 
     ${year.n ? `<section class="card">
@@ -249,7 +290,7 @@ function renderShifts() {
     <section class="card cal">
       <div class="cal-nav">
         <button class="icon-btn sm" data-cal="-1" aria-label="Previous month">‹</button>
-        <div><b>${MONTHS[m - 1]} ${y}</b><div class="muted small">${usd0(monthSum.pay)} · ${monthSum.n} shifts · ${hrs(monthSum.hours)}</div></div>
+        <div><b>${MONTHS[m - 1]} ${y}</b><div class="muted small">${usd0(monthSum.pay)} · ${nShifts(monthSum.n)} · ${hrs(monthSum.hours)}</div></div>
         <button class="icon-btn sm" data-cal="1" aria-label="Next month">›</button>
       </div>
       <div class="cal-g">${dows}${cells}</div>
@@ -281,7 +322,8 @@ let pendingTemplate = null;
 // ---------- ADD / EDIT ----------
 function newShift() {
   const last = sorted()[0];
-  const date = pendingDate || today();
+  // Logging after midnight almost always means last night's shift.
+  const date = pendingDate || (new Date().getHours() < 5 ? addDays(today(), -1) : today());
   pendingDate = null;
   const sameDow = pendingTemplate || sorted().find((s) => dow(s.date) === dow(date));
   const tpl = pendingTemplate;
@@ -314,11 +356,30 @@ function chips(name, options, current) {
 function renderEdit(id) {
   const existing = id ? shifts.find((s) => s.id === id) : null;
   if (id && !existing) return go('#/shifts');
-  draft = existing ? structuredClone(existing) : newShift();
-  draft.photos = shiftPhotos(draft).map((p) => ({ ...p }));
+  let restored = false;
+  if (existing) draft = structuredClone(existing);
+  else {
+    const stash = readDraft();
+    if (stash) { draft = stash; restored = true; } else draft = newShift();
+  }
+  draft.photos = shiftPhotos(draft).map((p) => ({ ...p })).filter((p) => existing || !p.unsaved);
   pending.clear(); removed.clear();
-  drawEdit(existing, null);
+  dirty = restored; editingId = existing?.id || null;
+  drawEdit(existing, null, restored);
 }
+
+function stashDraft() {
+  if (!draft || draft.id) return; // only brand-new shifts are stashed
+  try { localStorage.setItem(K_DRAFT, JSON.stringify({ at: Date.now(), draft: { ...draft, photos: draft.photos.filter((p) => !pending.has(p.key)) } })); } catch {}
+}
+function readDraft() {
+  try {
+    const d = JSON.parse(localStorage.getItem(K_DRAFT) || 'null');
+    if (d && !d.draft.id && Date.now() - d.at < 36 * 3600e3) return d.draft;
+  } catch {}
+  return null;
+}
+const clearDraft = () => { clearTimeout(stashT); localStorage.removeItem(K_DRAFT); };
 
 function scanCard(scan) {
   if (scan?.busy) {
@@ -349,10 +410,11 @@ function scanCard(scan) {
   </section>`;
 }
 
-function drawEdit(existing, scan) {
+function drawEdit(existing, scan, restored = false) {
   view.innerHTML = `
     ${header(existing ? 'Edit shift' : 'Log shift', existing ? fmtDate(existing.date) : 'Scan your receipt or type it in', `<button class="icon-btn" data-cancel aria-label="Cancel">${ICON.x}</button>`)}
     <form id="f" autocomplete="off">
+      ${restored ? `<div class="banner">You have an unsaved shift, so it’s been restored. <button type="button" data-fresh>Start over</button></div>` : ''}
       ${scanCard(scan)}
       <section class="card">
         <h3>When & where</h3>
@@ -364,6 +426,7 @@ function drawEdit(existing, scan) {
           <label class="field"><span>Clock in</span><input type="time" name="start" value="${draft.start}"></label>
           <label class="field"><span>Clock out</span><input type="time" name="end" value="${draft.end}"></label>
         </div>
+        <div class="dup" id="dup" hidden></div>
         <div class="field"><span>Section</span>${chips('section', settings.sections, draft.section)}</div>
         <div class="field"><span>Shift</span>${chips('type', settings.shiftTypes, draft.type)}</div>
       </section>
@@ -432,8 +495,21 @@ function drawEdit(existing, scan) {
     else if (el.name === 'feePct') draft.feePct = parseFloat(el.value) || 0;
     else if (['guests', 'breakMin'].includes(el.name)) draft[el.name] = parseInt(el.value) || 0;
     else draft[el.name] = el.value;
+    markDirty();
     refreshCalc();
   });
+  f.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.target.tagName === 'TEXTAREA') return;
+    e.preventDefault();
+    const fields = [...f.querySelectorAll('input:not([type=file]):not([type=date]):not([type=time]), textarea')].filter((x) => x.offsetParent);
+    const next = fields[fields.indexOf(e.target) + 1];
+    next ? next.focus() : e.target.blur();
+  });
+  f.addEventListener('focusout', (e) => {
+    const el = e.target;
+    if (el.inputMode === 'decimal' && el.name !== 'feePct' && el.value !== '') el.value = (toCents(el.value) / 100).toFixed(2);
+  });
+  f.querySelectorAll('input[inputmode]').forEach((x) => x.setAttribute('enterkeyhint', 'next'));
   f.addEventListener('focusin', (e) => { if (e.target.inputMode === 'decimal') setTimeout(() => e.target.select(), 0); });
   f.addEventListener('submit', (e) => { e.preventDefault(); save(); });
 
@@ -443,21 +519,24 @@ function drawEdit(existing, scan) {
       const box = chip.parentElement; const key = box.dataset.chips;
       const v = chip.dataset.v;
       draft[key] = draft[key] === v ? '' : v;
+      markDirty();
       box.querySelectorAll('.chip').forEach((c) => c.classList.toggle('on', c.dataset.v === draft[key]));
       return;
     }
     const reset = e.target.closest('[data-reset]');
     if (reset) { draft.tipOuts[Number(reset.dataset.reset)].override = null; renderTipOutRows(); refreshCalc(); return; }
-    if (e.target.closest('[data-cancel]')) return history.length > 1 ? history.back() : go('#/home');
+    if (e.target.closest('[data-cancel]')) return cancelEdit(existing);
+    if (e.target.closest('[data-fresh]')) { clearDraft(); dirty = false; draft = newShift(); pending.clear(); return drawEdit(null, null); }
     if (e.target.closest('[data-delete]')) return deleteShift(draft.id);
     const rm = e.target.closest('[data-rmphoto]');
-    if (rm) { removePhoto(rm.dataset.rmphoto); renderGallery($('#gallery'), draft.photos, true); return; }
+    if (rm) { removePhoto(rm.dataset.rmphoto); markDirty(); renderGallery($('#gallery'), draft.photos, true); return; }
     const vw = e.target.closest('[data-view]');
     if (vw) return openViewer(vw.dataset.view);
   };
   $('.savebar [data-save]').onclick = save;
   $('#photo-in').onchange = async (e) => {
     for (const file of e.target.files) addPhoto(await shrinkImage(file), 'other');
+    markDirty();
     renderGallery($('#gallery'), draft.photos, true);
   };
   $('#scan-in').onchange = (e) => runScan(existing, [...e.target.files]);
@@ -465,6 +544,7 @@ function drawEdit(existing, scan) {
     const file = e.target.files[0]; if (!file) return;
     for (const p of draft.photos.filter((x) => x.kind === 'sheet')) removePhoto(p.key);
     addPhoto(await shrinkImage(file), 'sheet');
+    markDirty();
     renderGallery($('#gallery'), draft.photos, true);
     toast('Checkout sheet saved to this shift');
   };
@@ -498,11 +578,31 @@ async function runScan(existing, files) {
     // Keep the photos with the shift; a re-scan replaces the earlier receipt photos.
     for (const p of draft.photos.filter((x) => x.kind === 'receipt')) removePhoto(p.key);
     for (const file of files) addPhoto(await shrinkImage(file), 'receipt');
+    dirty = true;
     drawEdit(existing, { filled, checks: r.checks, derived: v.derived, verified: r.verified });
   } catch (err) {
     console.error(err);
     drawEdit(existing, { error: 'Scanning failed: ' + (err.message || err) + '. Check your connection the first time (the reader downloads once), or type the numbers in.' });
   }
+}
+
+function markDirty() {
+  dirty = true;
+  if (!editingId) { clearTimeout(stashT); stashT = setTimeout(stashDraft, 400); }
+}
+
+function cancelEdit(existing) {
+  const leave = () => {
+    dirty = false; pending.clear(); removed.clear();
+    if (!existing) clearDraft();
+    existing ? location.replace('#/shift/' + existing.id) : (history.length > 1 ? history.back() : go('#/home'));
+  };
+  if (!dirty) return leave();
+  sheet({
+    title: existing ? 'Discard your changes?' : 'Discard this shift?',
+    message: existing ? 'Your edits to this shift won’t be saved.' : 'Nothing you entered will be saved.',
+    actions: [{ label: existing ? 'Discard changes' : 'Discard shift', style: 'danger', run: leave }, { label: 'Keep editing' }],
+  });
 }
 
 function addPhoto(blob, kind) {
@@ -558,6 +658,12 @@ function refreshCalc() {
   set('o-hours-l', `Hours: ${hrs(r.hours)}`);
   set('o-wages', r.wages ? usd(r.wages) + ' wages' : '');
   set('o-total', r.hours ? `${usd(r.totalPay)} total · ${usd(r.effHourly)}/hr` : '');
+  const dupEl = $('#dup');
+  if (dupEl) {
+    const other = shifts.find((x) => x.date === draft.date && x.id !== draft.id);
+    dupEl.hidden = !other;
+    if (other) dupEl.innerHTML = `You already logged ${relDate(other.date).toLowerCase() === 'today' ? 'a shift today' : 'a shift on ' + fmtDate(other.date)} (${usd(compute(other).netTips)}). That’s fine for a double; just make sure it isn’t a duplicate.`;
+  }
   r.tipOuts.forEach((t, i) => {
     set(`o-tobase-${i}`, usd(r[t.base] || 0));
     const inp = $(`[name="to.${i}"]`); if (inp) inp.placeholder = plain(t.auto);
@@ -568,6 +674,7 @@ async function save() {
   const f = $('#f');
   if (!draft.date) { f.date.focus(); return; }
   const isNew = !draft.id;
+  clearDraft(); // cancel any pending autosave before the draft gets an id
   if (isNew) { draft.id = uid(); draft.created = Date.now(); }
   draft.updated = Date.now();
   try {
@@ -579,18 +686,25 @@ async function save() {
   shifts = isNew ? [...shifts, draft] : shifts.map((s) => (s.id === draft.id ? draft : s));
   saveShifts(shifts);
   requestPersistence();
-  toast(isNew ? 'Shift saved' : 'Saved');
+  dirty = false; clearDraft();
+  if (isNew && !settings.onboarded) { settings.onboarded = true; saveSettings(settings); }
+  toast(isNew ? `Shift saved · ${usd(compute(draft).netTips)} net` : 'Changes saved');
   location.replace('#/shift/' + draft.id);
 }
 
-async function deleteShift(id) {
-  if (!confirm('Delete this shift? This can’t be undone.')) return;
+function deleteShift(id) {
   const sh = shifts.find((s) => s.id === id);
+  if (!sh) return;
   shifts = shifts.filter((s) => s.id !== id);
   saveShifts(shifts);
-  for (const p of sh ? shiftPhotos(sh) : []) { try { await delPhoto(p.key); } catch {} }
-  toast('Shift deleted');
+  dirty = false;
+  let undone = false;
   location.replace('#/shifts');
+  toast(`Deleted ${relDate(sh.date)}`, {
+    action: 'Undo', ms: 6000,
+    run: () => { undone = true; shifts = [...shifts, sh]; saveShifts(shifts); render(); toast('Shift restored'); },
+    done: async () => { if (!undone) for (const p of shiftPhotos(sh)) { try { await delPhoto(p.key); } catch {} } },
+  });
 }
 
 function shrinkImage(file, max = 1600) {
@@ -636,7 +750,7 @@ function renderDetail(id) {
       `<a class="icon-btn" href="#/edit/${sh.id}" aria-label="Edit">${ICON.edit}</a>`)}
     <section class="hero card">
       <div class="hero-l">Net tips</div>
-      <div class="hero-v money">${usd(r.netTips)}</div>
+      <div class="hero-v money" data-count="${r.netTips}">${usd(r.netTips)}</div>
       <div class="hero-s">${r.hours ? `${hrs(r.hours)} · ${usd(r.tipsPerHour)}/hr in tips` : ''}${r.wages ? ` · ${usd(r.totalPay)} with wages` : ''}</div>
     </section>
 
@@ -682,6 +796,14 @@ function renderDetail(id) {
       <button class="btn ghost" data-dup>Duplicate</button>
       <a class="btn ghost" href="#/edit/${sh.id}">Edit</a>
     </div>
+    ${(() => {
+      const list = sorted(); const i = list.findIndex((x) => x.id === sh.id);
+      const newer = list[i - 1], older = list[i + 1];
+      return newer || older ? `<nav class="pager">
+        ${older ? `<a href="#/shift/${older.id}" class="pg"><span>‹ Older</span><b>${fmtDate(older.date)}</b></a>` : '<span></span>'}
+        ${newer ? `<a href="#/shift/${newer.id}" class="pg r"><span>Newer ›</span><b>${fmtDate(newer.date)}</b></a>` : '<span></span>'}
+      </nav>` : '';
+    })()}
   `;
   pending.clear();
   renderGallery($('#gallery'), shiftPhotos(sh), false);
@@ -734,7 +856,7 @@ function renderInsights() {
     <div class="seg">${Object.entries(ranges).map(([k, v]) => `<button class="${k === insightRange ? 'on' : ''}" data-range="${k}">${v}</button>`).join('')}</div>
     ${!s.n ? `<div class="empty-state"><p>No shifts in this range yet.</p></div>` : `
     <div class="grid2">
-      ${stat('Take-home', usd0(s.pay), `${s.n} shifts · ${hrs(s.hours)}`)}
+      ${stat('Take-home', usd0(s.pay), `${nShifts(s.n)} · ${hrs(s.hours)}`)}
       ${stat('Effective hourly', s.hours ? usd(s.perHour) : '—', `${usd(s.tipsPerHour)} tips/hr`)}
       ${stat('Avg per shift', usd(s.avgNet), 'net tips')}
       ${stat('Tip %', pct(s.tipPct), 'of net sales')}
@@ -864,7 +986,7 @@ function renderSettings() {
 async function storageLine() {
   const photos = shifts.flatMap(shiftPhotos);
   const known = photos.reduce((a, p) => a + (p.size || 300000), 0);
-  let line = `Tippage · ${shifts.length} shifts · ${photos.length} photos (~${(known / 1e6).toFixed(1)} MB)`;
+  let line = `Tippage · ${nShifts(shifts.length)} · ${photos.length} photos (~${(known / 1e6).toFixed(1)} MB)`;
   try {
     const est = await navigator.storage?.estimate?.();
     if (est?.usage) line += ` · ${(est.usage / 1e6).toFixed(0)} MB used in total`;
@@ -909,13 +1031,101 @@ function exportJSON() {
 }
 
 // ---------- toast ----------
-let toastT;
-function toast(msg) {
+let toastT, toastDone;
+function toast(msg, { action, run, done, ms } = {}) {
   const el = $('#toast');
-  el.textContent = msg;
+  if (toastDone) { toastDone(); toastDone = null; }
+  el.innerHTML = `<span>${esc(msg)}</span>${action ? `<button type="button">${esc(action)}</button>` : ''}`;
   el.classList.toggle('err', /fail|could|n’t|isn’t|not /i.test(msg));
+  el.classList.toggle('act', !!action);
   el.classList.add('show');
-  clearTimeout(toastT); toastT = setTimeout(() => el.classList.remove('show'), 1800);
+  toastDone = done || null;
+  if (action) el.querySelector('button').onclick = () => { toastDone = null; clearTimeout(toastT); el.classList.remove('show'); run?.(); };
+  clearTimeout(toastT);
+  toastT = setTimeout(() => { el.classList.remove('show'); if (toastDone) { toastDone(); toastDone = null; } }, ms || 2000);
+}
+
+// ---------- action sheet ----------
+function sheet({ title, message, actions }) {
+  const wrap = document.createElement('div');
+  wrap.className = 'sheet-wrap';
+  wrap.innerHTML = `<div class="sheet" role="dialog" aria-modal="true">
+    <div class="sheet-grip"></div>
+    ${title ? `<h4>${esc(title)}</h4>` : ''}${message ? `<p>${esc(message)}</p>` : ''}
+    ${actions.map((a, i) => `<button type="button" class="btn ${a.style === 'danger' ? 'danger' : a.style === 'primary' ? '' : 'ghost'} wide" data-i="${i}">${esc(a.label)}</button>`).join('')}
+  </div>`;
+  const close = () => { wrap.classList.add('out'); setTimeout(() => wrap.remove(), 220); };
+  wrap.onclick = (e) => {
+    const b = e.target.closest('[data-i]');
+    if (b) { close(); actions[Number(b.dataset.i)].run?.(); }
+    else if (e.target === wrap) close();
+  };
+  document.body.appendChild(wrap);
+}
+
+// ---------- count-up ----------
+function countUp() {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  document.querySelectorAll('[data-count]').forEach((el) => {
+    const target = Number(el.dataset.count); if (!target) return;
+    const t0 = performance.now(), dur = 700;
+    const step = (t) => {
+      const k = Math.min(1, (t - t0) / dur), e = 1 - Math.pow(1 - k, 3);
+      el.textContent = usd(Math.round(target * e));
+      if (k < 1) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  });
+}
+
+// ---------- welcome, install, CTA ----------
+function renderWelcome() {
+  document.querySelector('.tabbar').hidden = true;
+  view.innerHTML = `
+    <section class="welcome">
+      <img class="logo-hero" src="icons/logo.jpg" alt="Tippage">
+      <h1>Tippage</h1>
+      <p class="tag">Your tips, tip-outs and take-home pay, worked out from your receipt in seconds.</p>
+      <form id="wf" class="card" autocomplete="off">
+        <label class="field"><span>What should we call you?</span><input name="name" placeholder="First name" value="${esc(settings.name)}" enterkeyhint="next"></label>
+        <label class="field"><span>Hourly wage</span><div class="money-in"><b>$</b><input name="wage" inputmode="decimal" value="${centsInput(settings.wage)}" enterkeyhint="done"></div></label>
+        <div class="field"><span>Tip-outs <em>change any time in Me</em></span>
+          <div class="to-sum">${settings.tipOuts.map((t) => `<div><b>${esc(t.name)}</b><span>${t.pct}% of ${BASES[t.base].toLowerCase()}</span></div>`).join('')}</div>
+        </div>
+        <button class="btn wide">Get started</button>
+      </form>
+      <p class="fine center">Everything stays on this phone. No account needed.</p>
+    </section>`;
+  $('#wf').onsubmit = (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    settings = { ...settings, name: fd.get('name').trim(), wage: toCents(fd.get('wage')) || settings.wage, onboarded: true };
+    saveSettings(settings);
+    document.querySelector('.tabbar').hidden = false;
+    scrollMem.home = 0; currentRoute = null;
+    render();
+  };
+}
+
+function installCard() {
+  if (isStandalone() || localStorage.getItem('tippage.installHint') === 'no' || !/iPhone|iPad|iPod/.test(navigator.userAgent)) return '';
+  return `<section class="card install">
+    <img src="icons/icon-64.png" alt="">
+    <div class="grow"><b>Put Tippage on your Home Screen</b>
+      <p>Tap <span class="share">${ICON.share}</span> Share, then <b>Add to Home Screen</b>. You’ll get full-screen and offline use, and your data is safer.</p></div>
+    <button class="x" data-nohint aria-label="Dismiss">${ICON.x}</button>
+  </section>`;
+}
+
+function ctaCard() {
+  const h = new Date().getHours();
+  const day = h < 5 ? addDays(today(), -1) : today();
+  if ((h < 15 && h >= 5) || shifts.some((s) => s.date === day)) return '';
+  return `<a class="card cta" href="#/add">
+    <div class="cta-i">${ICON.camera}</div>
+    <div class="grow"><b>Log ${h < 5 ? 'last night’s' : 'tonight’s'} shift</b><span>Scan your receipt and it’s done in seconds</span></div>
+    <span class="chev">›</span>
+  </a>`;
 }
 
 // ---------- icons ----------
@@ -924,10 +1134,17 @@ const ICON = {
   plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
   x: '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>',
   edit: '<svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
+  share: '<svg viewBox="0 0 24 24"><path d="M12 3v12M8 7l4-4 4 4"/><path d="M5 11v8a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-8"/></svg>',
   camera: '<svg viewBox="0 0 24 24"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>',
 };
 
 // ---------- boot ----------
+document.addEventListener('click', (e) => {
+  if (e.target.closest('[data-nohint]')) {
+    localStorage.setItem('tippage.installHint', 'no');
+    e.target.closest('.install')?.remove();
+  }
+});
 render();
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   // When a new version installs, reload, but never while a shift form is open.
