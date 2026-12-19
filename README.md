@@ -11,7 +11,7 @@ A personal tip and pay tracker for restaurant shifts. It installs on an iPhone f
 - **Shifts:** a month calendar with daily totals and a list grouped by pay week.
 - **Insights:** averages by day of week, section, and shift type, where your tip-outs go, and your best shift.
 - **Scan receipt:** take one or two photos of the Shift Review Summary and the form fills itself in. Text recognition runs on your phone (Tesseract.js, included in `vendor/`). The app then checks its reading against the receipt's own totals, sales against Total net sales and tips against Total tips & fees, and outlines every field it filled so you can check it.
-- **Checkout sheet check:** scan your handwritten sheet and every line is compared with what the receipt says it should be. Text recognition can't reliably read handwriting, so it only *confirms* numbers it expects (✓). For any line it can't confirm, you tap Same or Different, and differences are flagged in red.
+- **Checkout sheet photo:** attach a photo of your handwritten sheet to the shift for your records.
 - **Every photo is saved with its shift** (receipts, checkout sheet, extras), resized to about 250 KB each. Tap a photo to view it full-screen.
 - **Notes and duplicate shift.**
 - **Data:** CSV export, JSON backup and restore.
@@ -25,4 +25,4 @@ Data lives in the browser storage for that home-screen app. Use **Me → Back up
 
 ## Develop
 No build step. Serve the folder with `python3 -m http.server` and open `localhost:8000`.
-Tests: `node tests/calc.test.mjs` (money math, checked against a real receipt) and `node tests/receipt.test.mjs` (receipt reading), and `node tests/sheet.test.mjs` (checkout sheet comparison).
+Tests: `node tests/calc.test.mjs` (money math, checked against a real receipt) and `node tests/receipt.test.mjs` (receipt reading).

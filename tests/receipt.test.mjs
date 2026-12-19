@@ -61,4 +61,15 @@ assert.ok(both.verified.tips && both.verified.tipsVia === 'amount');
 const viaTax = resolve(parseCandidates(`Total net sales $2,100.50\nTax $226.33\nTotal gratuity and fees $97.60\nNon-cash tips $389.78\nNon-cash tips $399.76\nTotal amount $2,824.19`));
 assert.equal(viaTax.result.nonCashTips, 39976);
 
+// Reported bug: garbled "Non-cash" line was taken as cash tips.
+const bugC = resolve(parseCandidates(`Total gratuity and fees $97.60\nNen-cash tips (19%) $399.76\nCash tips (declared) -\nGross sales $2,326.83\nTotal amount $2,824.19`));
+assert.equal(bugC.result.nonCashTips, 39976);
+assert.equal(bugC.result.cashTips, 0, 'garbled non-cash line must not become cash');
+const bugD = resolve(parseCandidates(`Non-cash tips $399.76\nNon cash tips $399.76\nmon-cash tips $399.76\nTotal gratuity and fees $97.60\nGross sales $2,326.83\nTotal amount $2,824.19`));
+assert.equal(bugD.result.cashTips, 0);
+// A real declared cash amount still comes through
+const cashOk = resolve(parseCandidates(`Total gratuity and fees $97.60\nNon-cash tips $399.76\nCash tips (declared) $40.00\nTips withheld (3%) $14.92\nTotal tips & fees $522.44`));
+assert.equal(cashOk.result.cashTips, 4000);
+assert.ok(cashOk.verified.tips);
+
 console.log('all receipt tests passed');

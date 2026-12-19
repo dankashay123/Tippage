@@ -1,5 +1,4 @@
 import { CATEGORIES, BASES, compute } from './calc.js';
-import { compareSheet } from './sheet-check.js';
 import {
   loadSettings, saveSettings, loadShifts, saveShifts, uid,
   putPhoto, getPhoto, delPhoto, requestPersistence, DEFAULT_SETTINGS,
@@ -94,8 +93,30 @@ function render() {
 }
 
 // ---------- small components ----------
-const header = (title, sub = '', right = '') =>
-  `<header class="top"><div><h1>${title}</h1>${sub ? `<p class="sub">${sub}</p>` : ''}</div>${right}</header>`;
+const header = (title, sub = '', right = '', eyebrow = '') =>
+  `<header class="top"><div>${eyebrow ? `<div class="eyebrow">${eyebrow}</div>` : ''}<h1>${title}</h1>${sub ? `<p class="sub">${sub}</p>` : ''}</div>${right}</header>`;
+
+/** Smooth area sparkline for a short series of values. */
+function sparkline(values, labels, upto = values.length - 1) {
+  // Line runs only through `upto` (today); later days are just axis labels.
+  const w = 360, h = 56, slots = values.length, max = Math.max(1, ...values);
+  const pts = values.slice(0, upto + 1).map((v, i) => [(i / (slots - 1)) * w, h - 6 - (v / max) * (h - 14)]);
+  if (pts.length === 1) pts.push([pts[0][0] + 0.01, pts[0][1]]);
+  let d = `M${pts[0][0]},${pts[0][1]}`;
+  for (let i = 1; i < pts.length; i++) {
+    const [x0, y0] = pts[i - 1], [x1, y1] = pts[i], cx = (x0 + x1) / 2;
+    d += ` C${cx},${y0} ${cx},${y1} ${x1},${y1}`;
+  }
+  const last = pts[pts.length - 1];
+  const dots = pts.map(([x, y], i) => values[i] ? `<circle cx="${x}" cy="${y}" r="3.2" fill="#6bf7b9" stroke="#0a1611" stroke-width="2"/>` : '').join('');
+  return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true">
+    <defs><linearGradient id="sg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3cf0a0" stop-opacity=".35"/><stop offset="1" stop-color="#3cf0a0" stop-opacity="0"/></linearGradient>
+    <linearGradient id="sl" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#22c9ad"/><stop offset="1" stop-color="#6bf7b9"/></linearGradient></defs>
+    <path d="${d} L${last[0]},${h} L0,${h} Z" fill="url(#sg)" stroke="none"/>
+    <path d="${d}" fill="none" stroke="url(#sl)" stroke-width="2.4" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
+    ${dots}</svg>
+    <div class="spark-l">${labels.map((l) => `<span>${l}</span>`).join('')}</div>`;
+}
 
 function shiftRow(sh) {
   const r = compute(sh);
@@ -113,7 +134,7 @@ function barChart(items, { height = 140, fmt = usd0, highlightLast = false } = {
   return `<div class="bars" style="height:${height}px">${items.map((it, i) => `
     <div class="bar-col" style="width:${w}%">
       <div class="bar-val">${it.value ? fmt(it.value) : ''}</div>
-      <div class="bar ${highlightLast && i === items.length - 1 ? 'hi' : ''} ${it.value ? '' : 'empty'}" style="height:${(it.value / max) * 100}%"></div>
+      <div class="bar ${(highlightLast && i === items.length - 1) || it.hi ? 'hi' : ''} ${it.value ? '' : 'empty'}" style="height:${(it.value / max) * 100}%"></div>
       <div class="bar-lbl">${esc(it.label)}</div>
     </div>`).join('')}</div>`;
 }
@@ -142,16 +163,21 @@ function renderHome() {
   const goal = settings.weeklyGoal;
   const goalPct = goal ? Math.min(1, week.pay / goal) : 0;
   const delta = week.pay - lastWeek.pay;
-  const hello = settings.name ? `Hey, ${esc(settings.name)}` : 'Tippage';
+  const hr = new Date().getHours();
+  const greet = hr < 12 ? 'Good morning' : hr < 17 ? 'Good afternoon' : 'Good evening';
+  const hello = settings.name ? `${greet}, ${esc(settings.name)}` : greet;
+  const days = Array.from({ length: 7 }, (_, i) => addDays(ws, i));
+  const daily = days.map((d) => summarize(inRange(d, d)).pay);
   const recent = sorted().slice(0, 4);
   const cap = 2500000;
 
   view.innerHTML = `
-    ${header(hello, `Pay week ${fmtShort(ws)} – ${fmtShort(addDays(ws, 6))}`, `<a class="icon-btn" href="#/settings" aria-label="Settings">${ICON.gear}</a>`)}
+    ${header(hello, '', `<a class="icon-btn" href="#/settings" aria-label="Settings">${ICON.gear}</a>`, fmtDate(t))}
     <section class="hero card">
-      <div class="hero-l">This week</div>
+      <div class="hero-l">This pay week · ${fmtShort(ws)} – ${fmtShort(addDays(ws, 6))}</div>
       <div class="hero-v money">${usd(week.pay)}</div>
       <div class="hero-s">${usd(week.net)} tips${week.wages ? ` + ${usd(week.wages)} wages` : ''} · ${week.n} shift${week.n === 1 ? '' : 's'} · ${hrs(week.hours)}</div>
+      ${sparkline(daily, days.map((d) => DOW[dow(d)][0]), Math.max(0, days.indexOf(t)))}
       ${lastWeek.n ? `<div class="pill ${delta >= 0 ? 'up' : 'down'}">${delta >= 0 ? '▲' : '▼'} ${usd0(Math.abs(delta))} vs last week</div>` : ''}
       ${goal ? `<div class="goal"><div class="goal-bar"><div style="width:${goalPct * 100}%"></div></div>
         <div class="goal-t"><span>${pct(goalPct, 0)} of ${usd0(goal)} goal</span><span>${goal > week.pay ? usd0(goal - week.pay) + ' to go' : 'Goal hit 🎉'}</span></div></div>` : ''}
@@ -194,6 +220,8 @@ function renderShifts() {
   const byDay = {};
   for (const s of shifts) if (s.date.startsWith(calMonth)) (byDay[s.date] ||= []).push(s);
   const monthSum = summarize(shifts.filter((s) => s.date.startsWith(calMonth)));
+  const dayNet = (l) => l.reduce((a, s) => a + compute(s).netTips, 0);
+  const maxDay = Math.max(1, ...Object.values(byDay).map(dayNet));
 
   let cells = '';
   for (let i = 0; i < lead; i++) cells += '<div class="cal-c blank"></div>';
@@ -201,7 +229,7 @@ function renderShifts() {
     const ds = `${calMonth}-${pad(d)}`;
     const list = byDay[ds];
     const net = list ? list.reduce((a, s) => a + compute(s).netTips, 0) : 0;
-    cells += `<button class="cal-c ${list ? 'has' : ''} ${ds === t ? 'today' : ''} ${ds === calDay ? 'sel' : ''}" data-day="${ds}">
+    cells += `<button style="--heat:${list ? (0.25 + 0.75 * dayNet(list) / maxDay).toFixed(2) : 0}" class="cal-c ${list ? 'has' : ''} ${ds === t ? 'today' : ''} ${ds === calDay ? 'sel' : ''}" data-day="${ds}">
       <span>${d}</span>${list ? `<i>${usd0(net)}</i>` : ''}</button>`;
   }
   const dows = Array.from({ length: 7 }, (_, i) => `<div class="cal-h">${DOW[(i + settings.weekStart) % 7][0]}</div>`).join('');
@@ -270,7 +298,7 @@ function newShift() {
     feePct: settings.feePct,
     tipOuts: (tpl?.tipOuts || settings.tipOuts).map((t) => ({ name: t.name, pct: t.pct, base: t.base })),
     wage: tpl?.wage ?? settings.wage,
-    notes: '', photos: [], sheetText: null, sheetManual: {},
+    notes: '', photos: [],
   };
 }
 
@@ -288,20 +316,18 @@ function renderEdit(id) {
   if (id && !existing) return go('#/shifts');
   draft = existing ? structuredClone(existing) : newShift();
   draft.photos = shiftPhotos(draft).map((p) => ({ ...p }));
-  draft.sheetManual ||= {};
   pending.clear(); removed.clear();
   drawEdit(existing, null);
 }
 
 function scanCard(scan) {
   if (scan?.busy) {
-    return `<section class="card scan" id="scan"><h3>${scan.busy === 'sheet' ? 'Reading checkout sheet' : 'Scanning receipt'}</h3>
+    return `<section class="card scan" id="scan"><h3>Scanning receipt</h3>
       <div class="goal-bar"><div id="scan-bar" style="width:0%"></div></div>
       <div class="muted small" id="scan-lbl" style="margin-top:8px">Starting…</div></section>`;
   }
   let body = '';
   if (scan?.error) body = `<div class="scan-res bad">${esc(scan.error)}</div>`;
-  else if (scan?.sheet) body = `<div class="scan-res">Checkout sheet read. See the comparison under Tip-outs.</div>`;
   else if (scan) {
     const n = scan.filled.length;
     body = n ? `<div class="scan-res">Filled ${n} field${n === 1 ? '' : 's'} <span class="muted">(outlined in gold)</span>.
@@ -317,15 +343,15 @@ function scanCard(scan) {
   return `<section class="card scan" id="scan">
     <div class="two">
       <label class="btn scan-btn">${ICON.camera} Receipt<input type="file" accept="image/*" multiple id="scan-in" hidden></label>
-      <label class="btn ghost scan-btn">${ICON.camera} Checkout sheet<input type="file" accept="image/*" id="sheet-in" hidden></label>
+      <label class="btn ghost scan-btn">${ICON.camera} Sheet photo<input type="file" accept="image/*" id="sheet-in" hidden></label>
     </div>
-    ${body || '<p class="fine center">Scan your Shift Review Summary (1–2 photos, flat, good light) and the numbers fill in. Then scan your handwritten checkout sheet to compare. Everything is read on your phone, and photos are saved with the shift.</p>'}
+    ${body || '<p class="fine center">Scan your Shift Review Summary (1–2 photos, flat, good light) and the numbers fill in. Add a photo of your checkout sheet for your records. Everything stays on your phone.</p>'}
   </section>`;
 }
 
 function drawEdit(existing, scan) {
   view.innerHTML = `
-    ${header(existing ? 'Edit shift' : 'Log shift', existing ? fmtDate(existing.date) : 'Copy straight off your receipt', `<button class="icon-btn" data-cancel aria-label="Cancel">${ICON.x}</button>`)}
+    ${header(existing ? 'Edit shift' : 'Log shift', existing ? fmtDate(existing.date) : 'Scan your receipt or type it in', `<button class="icon-btn" data-cancel aria-label="Cancel">${ICON.x}</button>`)}
     <form id="f" autocomplete="off">
       ${scanCard(scan)}
       <section class="card">
@@ -366,11 +392,6 @@ function drawEdit(existing, scan) {
         <h3>Tip-outs <em>tap an amount to override</em></h3>
         <div id="tipouts"></div>
         <div class="calc-line"><span>Total tip out</span><b id="o-tipout"></b></div>
-      </section>
-
-      <section class="card" id="sheet-card" ${draft.sheetText == null && !draft.photos.some((p) => p.kind === 'sheet') ? 'hidden' : ''}>
-        <h3>Checkout sheet vs receipt</h3>
-        <div id="sheet-rows"></div>
       </section>
 
       <section class="card">
@@ -430,21 +451,9 @@ function drawEdit(existing, scan) {
     if (e.target.closest('[data-cancel]')) return history.length > 1 ? history.back() : go('#/home');
     if (e.target.closest('[data-delete]')) return deleteShift(draft.id);
     const rm = e.target.closest('[data-rmphoto]');
-    if (rm) { removePhoto(rm.dataset.rmphoto); renderGallery($('#gallery'), draft.photos, true); refreshSheet(); return; }
+    if (rm) { removePhoto(rm.dataset.rmphoto); renderGallery($('#gallery'), draft.photos, true); return; }
     const vw = e.target.closest('[data-view]');
     if (vw) return openViewer(vw.dataset.view);
-    const same = e.target.closest('[data-same]');
-    if (same) { draft.sheetManual[same.dataset.same] = { same: true }; return refreshSheet(); }
-    const diff = e.target.closest('[data-diff]');
-    if (diff) {
-      const k = diff.dataset.diff;
-      const line = compareSheet(compute(draft), draft.sheetText, draft.sheetManual).find((l) => l.key === k);
-      const v = prompt(`What does your sheet say for ${line.label}?`, line.written != null ? plain(line.written) : '');
-      if (v != null && v.trim() !== '') draft.sheetManual[k] = { written: toCents(v) };
-      return refreshSheet();
-    }
-    const undo = e.target.closest('[data-undo]');
-    if (undo) { delete draft.sheetManual[undo.dataset.undo]; return refreshSheet(); }
   };
   $('.savebar [data-save]').onclick = save;
   $('#photo-in').onchange = async (e) => {
@@ -452,7 +461,13 @@ function drawEdit(existing, scan) {
     renderGallery($('#gallery'), draft.photos, true);
   };
   $('#scan-in').onchange = (e) => runScan(existing, [...e.target.files]);
-  $('#sheet-in').onchange = (e) => runSheetScan(existing, e.target.files[0]);
+  $('#sheet-in').onchange = async (e) => {
+    const file = e.target.files[0]; if (!file) return;
+    for (const p of draft.photos.filter((x) => x.kind === 'sheet')) removePhoto(p.key);
+    addPhoto(await shrinkImage(file), 'sheet');
+    renderGallery($('#gallery'), draft.photos, true);
+    toast('Checkout sheet saved to this shift');
+  };
 }
 
 async function runScan(existing, files) {
@@ -490,30 +505,6 @@ async function runScan(existing, files) {
   }
 }
 
-async function runSheetScan(existing, file) {
-  if (!file) return;
-  $('#scan').outerHTML = scanCard({ busy: 'sheet' });
-  try {
-    const mod = await import('./scan.js');
-    const blob = await shrinkImage(file);
-    draft.sheetText = await mod.scanSheet(file, {
-      onProgress: (f, label) => {
-        const bar = $('#scan-bar'), lbl = $('#scan-lbl');
-        if (bar) bar.style.width = Math.round(f * 100) + '%';
-        if (lbl) lbl.textContent = label;
-      },
-    });
-    draft.sheetManual = {};
-    for (const p of draft.photos.filter((x) => x.kind === 'sheet')) removePhoto(p.key);
-    addPhoto(blob, 'sheet');
-    drawEdit(existing, { sheet: true });
-    $('#sheet-card').scrollIntoView({ behavior: 'smooth', block: 'start' });
-  } catch (err) {
-    console.error(err);
-    drawEdit(existing, { error: 'Reading the sheet failed: ' + (err.message || err) });
-  }
-}
-
 function addPhoto(blob, kind) {
   const key = uid();
   pending.set(key, blob);
@@ -545,37 +536,6 @@ async function openViewer(key) {
   document.body.appendChild(v);
 }
 
-function sheetRowsHTML(sh, editable) {
-  const lines = compareSheet(compute(sh), sh.sheetText, sh.sheetManual || {});
-  const n = { match: 0, diff: 0, unknown: 0 };
-  lines.forEach((l) => n[l.status]++);
-  const summary = n.diff ? `<div class="chk bad">${n.diff} line${n.diff > 1 ? 's' : ''} different from the receipt</div>`
-    : n.unknown ? `<div class="chk warn">${n.match} of ${lines.length} confirmed. Check the rest against your sheet photo</div>`
-    : `<div class="chk ok">✓ Every line matches the receipt</div>`;
-  const sheetPhoto = (sh.photos || []).find((p) => p.kind === 'sheet');
-  return `${summary}
-    ${sheetPhoto ? `<button type="button" class="link small" data-view="${sheetPhoto.key}">View sheet photo</button>` : ''}
-    <div class="sheet-rows">${lines.map((l) => `
-      <div class="sr ${l.status}">
-        <span class="si">${l.status === 'match' ? '✓' : l.status === 'diff' ? '✗' : '?'}</span>
-        <div class="grow"><div>${esc(l.label)}</div>
-          <div class="m">${l.status === 'match' ? (l.by === 'scan' ? 'found on sheet' : 'you confirmed') :
-            l.status === 'diff' ? `sheet says ${usd(l.written)}, off by ${usd(Math.abs(l.written - l.cents))}` : 'couldn’t read'}</div></div>
-        <b>${usd(l.cents)}</b>
-        ${editable ? (l.status === 'unknown'
-          ? `<div class="sr-btns"><button type="button" data-same="${esc(l.key)}">Same</button><button type="button" data-diff="${esc(l.key)}">Different</button></div>`
-          : l.by === 'you' ? `<div class="sr-btns"><button type="button" data-undo="${esc(l.key)}">Undo</button></div>` : '') : ''}
-      </div>`).join('')}</div>`;
-}
-
-function refreshSheet() {
-  const card = $('#sheet-card');
-  if (!card) return;
-  const show = draft.sheetText != null || draft.photos.some((p) => p.kind === 'sheet');
-  card.hidden = !show;
-  if (show) $('#sheet-rows').innerHTML = sheetRowsHTML(draft, true);
-}
-
 function renderTipOutRows() {
   const r = compute(draft);
   $('#tipouts').innerHTML = r.tipOuts.map((t, i) => `
@@ -602,7 +562,6 @@ function refreshCalc() {
     set(`o-tobase-${i}`, usd(r[t.base] || 0));
     const inp = $(`[name="to.${i}"]`); if (inp) inp.placeholder = plain(t.auto);
   });
-  refreshSheet();
 }
 
 async function save() {
@@ -718,7 +677,6 @@ function renderDetail(id) {
       ])}
     </section>
     ${sh.notes ? `<section class="card"><h3>Notes</h3><p class="notes">${esc(sh.notes)}</p></section>` : ''}
-    ${sh.sheetText != null || shiftPhotos(sh).some((p) => p.kind === 'sheet') ? `<section class="card"><h3>Checkout sheet vs receipt</h3>${sheetRowsHTML({ ...sh, photos: shiftPhotos(sh) }, false)}</section>` : ''}
     ${shiftPhotos(sh).length ? `<section class="card"><h3>Photos</h3><div class="gallery" id="gallery"></div></section>` : ''}
     <div class="two">
       <button class="btn ghost" data-dup>Duplicate</button>
@@ -757,6 +715,7 @@ function renderInsights() {
     return { label: DOW[d], value: Math.round(ss.avgNet), n: l.length, perHour: ss.tipsPerHour };
   });
   const best = [...byDow].filter((d) => d.n).sort((a, b) => b.value - a.value)[0];
+  if (best) best.hi = true;
 
   const groupBy = (key) => {
     const m = {};
@@ -953,7 +912,9 @@ function exportJSON() {
 let toastT;
 function toast(msg) {
   const el = $('#toast');
-  el.textContent = msg; el.classList.add('show');
+  el.textContent = msg;
+  el.classList.toggle('err', /fail|could|n’t|isn’t|not /i.test(msg));
+  el.classList.add('show');
   clearTimeout(toastT); toastT = setTimeout(() => el.classList.remove('show'), 1800);
 }
 

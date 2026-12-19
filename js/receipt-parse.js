@@ -62,9 +62,12 @@ const CATS = [
 
 const FIELDS = [
   ['autoGrat',    (l) => /gratuity|grat.{0,3}and.{0,3}fees/.test(l)],
-  ['nonCashTips', (l) => /non.?cash/.test(l)],
+  // "Non-cash tips", also garbled ("Nen-cash", "mon cash"): a short word fragment before "cash".
+  ['nonCashTips', (l) => !/decl/.test(l) && (/n[o0e]n.?cash/.test(l) || /\b[a-z0-9]{2,4}[\s-]?cash\s*tips/.test(l))],
   ['withheld',    (l) => /with.?held/.test(l)],
-  ['cashTips',    (l) => /cash\s*tips/.test(l) && !/non/.test(l)],
+  // Only a line that *starts* with "Cash tips" (or says "declared"). A garbled
+  // "Non-cash tips" like "Nen-cash tips" must not count as cash.
+  ['cashTips',    (l) => (/^\W*cash\s*tips/.test(l) || /decl/.test(l)) && !/n[o0e]n/.test(l)],
   ['totalTips',   (l) => /total\s*tips/.test(l)],
   ['totalSales',  (l) => /total\s*n[ea]t/.test(l)],
   ['grossSales',  (l) => /gr[o0]ss\s*sa/.test(l)],
@@ -183,7 +186,9 @@ export function resolve(c, { defaultFeePct = 3 } = {}) {
   // ---- tips ----
   const F = c.fields;
   const nonCash = ranked(F.nonCashTips), grat = ranked(F.autoGrat).concat(F.autoGrat ? [] : [0]);
-  const cash = ranked(F.cashTips).concat([0]);
+  // A "cash" reading equal to a non-cash reading is that line misread: drop it.
+  const cashReads = ranked(F.cashTips).filter((x) => !(F.nonCashTips || []).includes(x));
+  const cash = cashReads.concat([0]);
   const totalTips = ranked(F.totalTips);
   const withheld = ranked(F.withheld);
   const calcFee = (gross) => Math.round(gross * defaultFeePct / 100 + 1e-7);
@@ -212,7 +217,8 @@ export function resolve(c, { defaultFeePct = 3 } = {}) {
     verified.tips = true;
   } else if (viaAmount) {
     const [n, g] = viaAmount;
-    const ca = ranked(F.cashTips)[0];
+    // This check doesn't involve cash tips, so only keep a cash reading that's clearly its own number.
+    const ca = cashReads.find((x) => x !== n) ?? 0;
     Object.assign(out, { nonCashTips: n, autoGrat: g, cashTips: ca });
     // A printed "Tips withheld" that's a plausible fee is kept; otherwise leave the fee alone.
     const w = withheld.find((x) => x >= 0 && x <= (n + g) * 0.1);
@@ -220,7 +226,7 @@ export function resolve(c, { defaultFeePct = 3 } = {}) {
     verified.tips = true;
     verified.tipsVia = 'amount';
   } else {
-    out.nonCashTips = nonCash[0]; out.autoGrat = ranked(F.autoGrat)[0]; out.cashTips = ranked(F.cashTips)[0];
+    out.nonCashTips = nonCash[0]; out.autoGrat = ranked(F.autoGrat)[0]; out.cashTips = cashReads.find((x) => x !== nonCash[0]);
     out.totalTips = totalTips[0]; out.withheld = withheld[0];
   }
   if (out.withheld != null && (out.nonCashTips || out.autoGrat)) {
