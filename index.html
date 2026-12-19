@@ -13,7 +13,9 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon-64.png" type="image/png">
 <link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="preload" href="fonts/instrument-sans.woff2" as="font" type="font/woff2" crossorigin>
 <style>
+@font-face { font-family: "Instrument Sans"; src: url(fonts/instrument-sans.woff2) format("woff2"); font-weight: 400 700; font-display: swap; }
 :root {
   --bg: #050706;
   --surface: rgba(255,255,255,.035);
@@ -41,8 +43,8 @@
 html { background: var(--bg); }
 body {
   margin: 0; min-height: 100vh; color: var(--text); background: var(--bg);
-  font: 16px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
-  -webkit-font-smoothing: antialiased; overscroll-behavior-y: none; letter-spacing: -.005em;
+  font: 16px/1.4 "Instrument Sans", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased; overscroll-behavior-y: none; letter-spacing: 0; font-feature-settings: "tnum";
 }
 body::before {
   content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none;
