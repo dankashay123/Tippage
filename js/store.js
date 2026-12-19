@@ -62,3 +62,9 @@ export const delPhoto = (id) => tx('readwrite', (s) => s.delete(id));
 export async function requestPersistence() {
   try { if (navigator.storage?.persist) await navigator.storage.persist(); } catch {}
 }
+
+const K_STUBS = 'tippage.stubs.v1';
+export function loadStubs() {
+  try { return JSON.parse(localStorage.getItem(K_STUBS) || '[]'); } catch { return []; }
+}
+export function saveStubs(list) { localStorage.setItem(K_STUBS, JSON.stringify(list)); }

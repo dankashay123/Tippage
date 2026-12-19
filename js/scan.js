@@ -112,3 +112,11 @@ export async function scanReceipts(files, { onProgress = () => {}, defaultFeePct
   return { ...res, checks: checkReceipt(res.result), text: texts.join('\n\n') };
 }
 
+
+/** Plain OCR text of one image (used for photographed paystubs). */
+export async function ocrImage(blob, { onProgress = () => {} } = {}) {
+  const w = await getWorker((m) => m.status === 'recognizing text' && onProgress(m.progress));
+  const img = await cleanImage(blob, { side: 2600, T: 0.14 });
+  const { data } = await w.recognize(img);
+  return data.text;
+}

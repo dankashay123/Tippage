@@ -13,6 +13,8 @@ A personal tip and pay tracker for restaurant shifts. It installs on an iPhone f
 - **Scan receipt:** take one or two photos of the Shift Review Summary and the form fills itself in. Text recognition runs on your phone (Tesseract.js, included in `vendor/`). The app then checks its reading against the receipt's own totals, sales against Total net sales and tips against Total tips & fees, and outlines every field it filled so you can check it.
 - **Checkout sheet photo:** attach a photo of your handwritten sheet to the shift for your records.
 - **Every photo is saved with its shift** (receipts, checkout sheet, extras), resized to about 250 KB each. Tap a photo to view it full-screen.
+- **Paychecks:** import paystubs as PDFs, screenshots or photos, or as one zip holding all of them. Amounts are read on the phone (pdf.js and fflate in `vendor/`). If one PDF holds several paystubs, each page becomes its own paycheck. Every paycheck can be reviewed and edited before it's added, duplicates are skipped, and the original file is kept.
+- **Paycheck check:** each paycheck is compared with the shifts logged in its pay period: hours, hourly pay (with overtime past 40 hours a week), and card tips + gratuity after tip-outs. Differences over $1 are flagged, and so are hours on the paystub that you haven't logged.
 - **Notes and duplicate shift.**
 - **Data:** CSV export, JSON backup and restore.
 

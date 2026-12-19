@@ -2,11 +2,15 @@ import { CATEGORIES, BASES, compute } from './calc.js';
 import {
   loadSettings, saveSettings, loadShifts, saveShifts, uid,
   putPhoto, getPhoto, delPhoto, requestPersistence, DEFAULT_SETTINGS,
+  loadStubs, saveStubs,
 } from './store.js';
+import { compareStub, sameStub } from './paystub-parse.js';
 
 // ---------- state ----------
 let settings = loadSettings();
 let shifts = loadShifts();
+let stubs = loadStubs();     // paychecks
+let shiftsTab = 'shifts';    // Shifts tab: 'shifts' | 'pay'
 let draft = null;          // shift being edited
 const pending = new Map();  // photo key → Blob, added in the open form but not saved yet
 const removed = new Set();  // photo keys to delete on save
@@ -91,7 +95,8 @@ function render() {
   if (currentRoute) scrollMem[currentRoute] = window.scrollY;
   if (currentRoute === 'add' && route !== 'add' && dirty) stashDraft(); // leaving mid-entry: keep it
   currentRoute = route;
-  document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.route === route));
+  const tabOf = { stub: 'shifts', stubedit: 'shifts', import: 'shifts', shift: 'shifts', edit: 'shifts' }[route] || route;
+  document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.route === tabOf));
   if (!settings.onboarded && !shifts.length && route === 'home') return renderWelcome();
   renderRoute(route, id);
   const keep = ['home', 'shifts', 'insights'].includes(route) ? scrollMem[route] || 0 : 0;
@@ -107,6 +112,9 @@ function renderRoute(route, id) {
     case 'shift': return renderDetail(id);
     case 'insights': return renderInsights();
     case 'settings': return renderSettings();
+    case 'import': return renderImport();
+    case 'stub': return renderStub(id);
+    case 'stubedit': return renderStubEdit(id);
     default: return renderHome();
   }
 }
@@ -224,6 +232,7 @@ function renderHome() {
     </section>
 
     ${ctaCard()}
+    ${paycheckCard()}
     <div class="grid3">
       ${stat('Per hour', week.hours ? usd(week.perHour) : '—', 'this week')}
       ${stat(MONTHS[parseD(t).getMonth()], usd0(month.pay), nShifts(month.n))}
@@ -252,6 +261,7 @@ function renderHome() {
 
 // ---------- SHIFTS ----------
 function renderShifts() {
+  if (shiftsTab === 'pay') return renderPaychecks();
   const t = today();
   calMonth = calMonth || t.slice(0, 7);
   const [y, m] = calMonth.split('-').map(Number);
@@ -287,6 +297,7 @@ function renderShifts() {
 
   view.innerHTML = `
     ${header('Shifts', `${shifts.length} logged`, `<a class="icon-btn" href="#/add" aria-label="Add shift">${ICON.plus}</a>`)}
+    ${segTabs('shifts')}
     <section class="card cal">
       <div class="cal-nav">
         <button class="icon-btn sm" data-cal="-1" aria-label="Previous month">‹</button>
@@ -307,6 +318,8 @@ function renderShifts() {
   `;
 
   view.onclick = (e) => {
+    const tb = e.target.closest('[data-tab]');
+    if (tb) { shiftsTab = tb.dataset.tab; scrollMem.shifts = 0; renderShifts(); return window.scrollTo(0, 0); }
     const c = e.target.closest('[data-cal]');
     if (c) { const d = new Date(y, m - 1 + Number(c.dataset.cal), 1); calMonth = ymd(d).slice(0, 7); calDay = null; return renderShifts(); }
     const day = e.target.closest('[data-day]');
@@ -964,7 +977,8 @@ function renderSettings() {
     if (e.target.closest('[data-wipe]')) {
       if (confirm('Erase ALL shifts and settings? Back up first!') && confirm('Really erase everything?')) {
         for (const s of shifts) for (const p of shiftPhotos(s)) { try { await delPhoto(p.key); } catch {} }
-        localStorage.clear(); settings = loadSettings(); shifts = []; toast('Erased'); go('#/home');
+        for (const st of stubs) if (st.fileKey) { try { await delPhoto(st.fileKey); } catch {} }
+        localStorage.clear(); settings = loadSettings(); shifts = []; stubs = []; toast('Erased'); go('#/home');
       }
     }
   };
@@ -978,6 +992,11 @@ function renderSettings() {
       for (const s of data.shifts) map.set(s.id, { ...s, hasPhoto: false, photos: [] });
       shifts = [...map.values()]; saveShifts(shifts);
       if (data.settings) { settings = { ...DEFAULT_SETTINGS, ...data.settings }; saveSettings(settings); }
+      if (Array.isArray(data.stubs)) {
+        const sm = new Map(stubs.map((x) => [x.id, x]));
+        for (const x of data.stubs) sm.set(x.id, { ...x, fileKey: sm.get(x.id)?.fileKey || null });
+        stubs = [...sm.values()]; saveStubs(stubs);
+      }
       toast('Restored'); renderSettings();
     } catch { toast('That file isn’t a Tippage backup'); }
   };
@@ -986,7 +1005,9 @@ function renderSettings() {
 async function storageLine() {
   const photos = shifts.flatMap(shiftPhotos);
   const known = photos.reduce((a, p) => a + (p.size || 300000), 0);
-  let line = `Tippage · ${nShifts(shifts.length)} · ${photos.length} photos (~${(known / 1e6).toFixed(1)} MB)`;
+  const files = stubs.filter((x) => x.fileKey);
+  const stubBytes = [...new Map(files.map((x) => [x.fileKey, x.size || 150000])).values()].reduce((a, b) => a + b, 0);
+  let line = `Tippage · ${nShifts(shifts.length)} · ${photos.length} photos (~${(known / 1e6).toFixed(1)} MB)${stubs.length ? ` · ${stubs.length} paystubs (~${(stubBytes / 1e6).toFixed(1)} MB)` : ''}`;
   try {
     const est = await navigator.storage?.estimate?.();
     if (est?.usage) line += ` · ${(est.usage / 1e6).toFixed(0)} MB used in total`;
@@ -1027,7 +1048,7 @@ function exportCSV() {
   download(`tippage-${today()}.csv`, csv, 'text/csv');
 }
 function exportJSON() {
-  download(`tippage-backup-${today()}.json`, JSON.stringify({ app: 'tippage', version: 1, exported: new Date().toISOString(), settings, shifts }, null, 2), 'application/json');
+  download(`tippage-backup-${today()}.json`, JSON.stringify({ app: 'tippage', version: 1, exported: new Date().toISOString(), settings, shifts, stubs }, null, 2), 'application/json');
 }
 
 // ---------- toast ----------
@@ -1137,6 +1158,403 @@ const ICON = {
   share: '<svg viewBox="0 0 24 24"><path d="M12 3v12M8 7l4-4 4 4"/><path d="M5 11v8a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-8"/></svg>',
   camera: '<svg viewBox="0 0 24 24"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>',
 };
+
+// ---------- PAYCHECKS (paystubs) ----------
+const STUB_MONEY = [
+  ['regPay', 'Regular pay'], ['otPay', 'Overtime pay'], ['cardTips', 'Card tips'], ['grat', 'Gratuity / service charge'],
+  ['cashTips', 'Cash tips (declared)'], ['otherPay', 'Other pay'], ['gross', 'Gross pay'], ['taxes', 'Taxes'], ['net', 'Net pay'],
+];
+const sortedStubs = () => [...stubs].sort((a, b) => (b.payDate || '').localeCompare(a.payDate || ''));
+const shiftFacts = () => shifts.map((s) => {
+  const r = compute(s);
+  return { date: s.date, hours: r.hours, wage: s.wage || 0, cardTips: r.cardTips, tipOutTotal: r.tipOutTotal, cash: r.cash };
+});
+const stubCheck = (st, facts = shiftFacts()) => compareStub(st, facts, { weekStartOf });
+const fmtRange = (a, b) => (a && b ? `${fmtShort(a)} – ${fmtShort(b)}` : 'Period unknown');
+const STATUS = {
+  ok: ['ok', '✓ Matches your shifts'],
+  off: ['bad', 'Doesn’t match your shifts'],
+  partial: ['warn', 'Some shifts not logged'],
+};
+const stubInput = '<input type="file" id="stub-in" accept=".pdf,.zip,application/pdf,application/zip,application/x-zip-compressed,image/*" multiple hidden>';
+const segTabs = (on) => `<div class="seg"><button class="${on === 'shifts' ? 'on' : ''}" data-tab="shifts">Shifts</button><button class="${on === 'pay' ? 'on' : ''}" data-tab="pay">Paychecks</button></div>`;
+
+function stubRow(st, facts) {
+  const c = stubCheck(st, facts);
+  const s = STATUS[c.status];
+  const h = st.regHours + st.otHours;
+  return `<a class="row" href="#/stub/${st.id}">
+    <div class="date-chip"><span>${st.payDate ? MONTHS[parseD(st.payDate).getMonth()] : '—'}</span><b>${st.payDate ? parseD(st.payDate).getDate() : '?'}</b></div>
+    <div class="grow"><div class="t">${fmtRange(st.start, st.end)}</div><div class="m">${[h ? hrs(h) : '', st.gross ? usd(st.gross) + ' gross' : ''].filter(Boolean).join(' · ')}</div></div>
+    <div class="right"><div class="t money">${usd(st.net)}</div><div class="m">${s ? `<span class="badge ${s[0]}">${c.status === 'ok' ? '✓ Checked' : c.status === 'off' ? '! Check' : 'Partial'}</span>` : 'net'}</div></div>
+  </a>`;
+}
+
+function renderPaychecks() {
+  const facts = shiftFacts();
+  const list = sortedStubs();
+  const yr = today().slice(0, 4);
+  const thisYear = list.filter((s) => (s.payDate || '').startsWith(yr));
+  const sum = (l, k) => l.reduce((a, s) => a + (s[k] || 0), 0);
+  const byYear = [];
+  for (const st of list) {
+    const y = (st.payDate || '????').slice(0, 4);
+    let g = byYear[byYear.length - 1];
+    if (!g || g.y !== y) byYear.push(g = { y, items: [] });
+    g.items.push(st);
+  }
+  const flagged = list.filter((s) => stubCheck(s, facts).status === 'off').length;
+
+  view.innerHTML = `
+    ${header('Paychecks', stubs.length ? `${stubs.length} paystub${stubs.length === 1 ? '' : 's'}` : 'Your paystubs',
+      `<label class="icon-btn" aria-label="Import paystubs">${ICON.plus}${stubInput}</label>`)}
+    ${segTabs('pay')}
+    ${list.length ? `
+      <section class="hero card">
+        <div class="hero-l">${yr} take-home from paychecks</div>
+        <div class="hero-v money" data-count="${sum(thisYear, 'net')}">${usd(sum(thisYear, 'net'))}</div>
+        <div class="hero-s">${usd(sum(thisYear, 'gross'))} gross · ${usd(sum(thisYear, 'cardTips') + sum(thisYear, 'grat'))} tips paid · ${thisYear.length} paycheck${thisYear.length === 1 ? '' : 's'}</div>
+        ${flagged ? `<div class="pill down">! ${flagged} paycheck${flagged === 1 ? '' : 's'} to check</div>` : ''}
+      </section>
+      ${byYear.map((g) => `<section class="card">
+        <div class="card-h"><h2>${g.y}</h2><span class="money">${usd(sum(g.items, 'net'))}</span></div>
+        <div class="list">${g.items.map((s) => stubRow(s, facts)).join('')}</div>
+      </section>`).join('')}
+      <div class="two"><label class="btn ghost">Import more${stubInput.replace('id="stub-in"', 'id="stub-in2"')}</label><a class="btn ghost" href="#/stubedit/new">Add by hand</a></div>
+    ` : `
+      <section class="card first">
+        <img class="logo-empty" src="icons/logo.jpg" alt="">
+        <h2>Bring in your paystubs</h2>
+        <p class="muted">Pick PDFs, screenshots, or one zip with all of them. Tippage reads the amounts on this phone, keeps the originals, and checks each paycheck against the shifts you logged.</p>
+        <label class="btn wide">${ICON.plus} Import paystubs${stubInput}</label>
+        <a class="btn ghost wide" href="#/stubedit/new">Add one by hand</a>
+      </section>`}
+  `;
+  view.onclick = (e) => {
+    const tb = e.target.closest('[data-tab]');
+    if (tb) { shiftsTab = tb.dataset.tab; scrollMem.shifts = 0; renderShifts(); window.scrollTo(0, 0); }
+  };
+  view.querySelectorAll('#stub-in, #stub-in2').forEach((inp) => { inp.onchange = (e) => startImport([...e.target.files]); });
+}
+
+// --- import ---
+let importState = null; // { busy, done, total, name, items }
+async function startImport(files) {
+  if (!files.length) return;
+  importState = { busy: true, done: 0, total: files.length, name: '', items: [] };
+  go('#/import');
+  const { readPaystubs } = await import('./import.js');
+  try {
+    const out = await readPaystubs(files, {
+      onProgress: (p) => {
+        Object.assign(importState, { done: p.done, total: p.total, name: p.name || '', phase: p.phase });
+        const el = $('#imp-prog');
+        if (el) {
+          el.querySelector('i').style.width = `${p.total ? Math.min(100, (p.done / p.total) * 100) : 0}%`;
+          el.querySelector('span').textContent = p.phase === 'unzip' ? 'Opening files…' : `Reading ${Math.min(p.total, Math.floor(p.done) + 1)} of ${p.total}${p.name ? ' · ' + p.name : ''}`;
+        }
+      },
+    });
+    const seen = [];
+    importState.items = out.map((r) => {
+      const st = r.stub;
+      const ok = st && (st.net || st.gross);
+      const dup = ok && (stubs.some((x) => sameStub(x, st)) || seen.some((x) => sameStub(x, st)));
+      if (ok) seen.push(st);
+      return { key: uid(), name: r.name, page: r.page, blob: r.blob, kind: r.kind, stub: st, warnings: r.warnings || [], dup, include: !!ok && !dup };
+    }).sort((a, b) => (b.stub?.payDate || '').localeCompare(a.stub?.payDate || ''));
+  } catch (e) {
+    importState.items = [];
+    toast('Couldn’t read those files');
+  }
+  importState.busy = false;
+  if (location.hash === '#/import') renderImport();
+}
+
+function renderImport() {
+  if (!importState) return go('#/shifts');
+  if (importState.busy) {
+    view.innerHTML = `${header('Importing', 'This stays on your phone')}
+      <section class="card scan"><div class="progress" id="imp-prog"><span>Opening files…</span><div class="pbar"><i style="width:0%"></i></div></div>
+      <p class="fine">PDFs read in a blink. Photos take a few seconds each.</p></section>`;
+    return;
+  }
+  const items = importState.items;
+  const nNew = items.filter((i) => i.include).length;
+  const nDup = items.filter((i) => i.dup).length;
+  const nBad = items.filter((i) => !i.stub || !(i.stub.net || i.stub.gross)).length;
+  const field = (i, k, label, type = 'money') => type === 'date'
+    ? `<label class="field"><span>${label}</span><input type="date" data-i="${i}" data-k="${k}" value="${items[i].stub?.[k] || ''}"></label>`
+    : type === 'hours'
+      ? `<label class="field"><span>${label}</span><input inputmode="decimal" data-i="${i}" data-k="${k}" data-t="h" value="${items[i].stub?.[k] || ''}" placeholder="0"></label>`
+      : `<label class="field"><span>${label}</span><div class="money-in"><b>$</b><input inputmode="decimal" data-i="${i}" data-k="${k}" data-t="c" value="${centsInput(items[i].stub?.[k])}" placeholder="0.00"></div></label>`;
+
+  view.innerHTML = `
+    ${header('Review', `${items.length} file${items.length === 1 ? '' : 's'} read`)}
+    <section class="card">
+      <div class="chk ok">${nNew} new paycheck${nNew === 1 ? '' : 's'} ready</div>
+      ${nDup ? `<div class="chk warn">${nDup} already in Tippage, skipped</div>` : ''}
+      ${nBad ? `<div class="chk bad">${nBad} couldn’t be read. Fill it in or leave it out</div>` : ''}
+      <p class="fine">Tap a paycheck to fix anything that looks wrong.</p>
+    </section>
+    ${items.map((it, i) => {
+      const st = it.stub || {};
+      return `<section class="card imp ${it.include ? '' : 'off'}">
+        <div class="imp-h">
+          <label class="tog"><input type="checkbox" data-inc="${i}" ${it.include ? 'checked' : ''}><span></span></label>
+          <div class="grow"><div class="t">${st.payDate ? 'Paid ' + fmtDate(st.payDate) + ', ' + st.payDate.slice(0, 4) : 'Pay date unknown'}</div>
+            <div class="m">${esc(it.name)}${it.page ? ` · page ${it.page}` : ''}</div></div>
+          <div class="right"><div class="t money">${st.net ? usd(st.net) : '—'}</div><div class="m">${fmtRange(st.start, st.end)}</div></div>
+        </div>
+        ${it.dup ? '<div class="chk warn">Already imported</div>' : ''}
+        ${it.warnings.map((w) => `<div class="chk ${it.stub ? 'warn' : 'bad'}">${esc(w)}</div>`).join('')}
+        <details><summary>Details</summary>
+          <div class="two">${field(i, 'payDate', 'Pay date', 'date')}<span></span></div>
+          <div class="two">${field(i, 'start', 'Period start', 'date')}${field(i, 'end', 'Period end', 'date')}</div>
+          <div class="two">${field(i, 'regHours', 'Regular hours', 'hours')}${field(i, 'regPay', 'Regular pay')}</div>
+          <div class="two">${field(i, 'otHours', 'Overtime hours', 'hours')}${field(i, 'otPay', 'Overtime pay')}</div>
+          <div class="two">${field(i, 'cardTips', 'Card tips')}${field(i, 'grat', 'Gratuity')}</div>
+          <div class="two">${field(i, 'cashTips', 'Cash tips')}${field(i, 'otherPay', 'Other pay')}</div>
+          <div class="two">${field(i, 'gross', 'Gross')}${field(i, 'taxes', 'Taxes')}</div>
+          <div class="two">${field(i, 'net', 'Net pay')}<span></span></div>
+        </details>
+      </section>`;
+    }).join('')}
+    <div class="savebar">
+      <button class="btn ghost" data-cancel>Cancel</button>
+      <button class="btn" data-commit ${nNew ? '' : 'disabled'}>Add ${nNew} paycheck${nNew === 1 ? '' : 's'}</button>
+    </div>`;
+
+  view.onchange = (e) => {
+    const inc = e.target.closest('[data-inc]');
+    if (inc) { items[inc.dataset.inc].include = inc.checked; return renderImportKeep(); }
+    const f = e.target.closest('[data-k]');
+    if (!f) return;
+    const it = items[f.dataset.i];
+    it.stub ||= { payDate: '', start: '', end: '', regHours: 0, regPay: 0, rate: 0, otHours: 0, otPay: 0, cardTips: 0, cashTips: 0, grat: 0, otherPay: 0, gross: 0, taxes: 0, net: 0 };
+    it.stub[f.dataset.k] = f.dataset.t === 'c' ? toCents(f.value) : f.dataset.t === 'h' ? (parseFloat(f.value) || 0) : f.value;
+    if (it.stub.net || it.stub.gross) { if (!it.dup && !it.touched) it.include = true; it.touched = true; }
+    renderImportKeep();
+  };
+  view.onclick = async (e) => {
+    if (e.target.closest('[data-cancel]')) { importState = null; shiftsTab = 'pay'; return location.replace('#/shifts'); }
+    if (e.target.closest('[data-commit]')) commitImport();
+  };
+}
+function renderImportKeep() {
+  const y = window.scrollY;
+  const open = [...view.querySelectorAll('details')].map((d) => d.open);
+  renderImport();
+  view.querySelectorAll('details').forEach((d, i) => { d.open = open[i]; });
+  window.scrollTo(0, y);
+}
+
+async function commitImport() {
+  const pick = importState.items.filter((i) => i.include && i.stub);
+  const fileKeys = new Map(); // one stored copy per file, even if a PDF held several stubs
+  let n = 0;
+  for (const it of pick) {
+    let fileKey = fileKeys.get(it.blob);
+    if (!fileKey) {
+      fileKey = 'stub:' + uid();
+      try { await putPhoto(fileKey, it.blob); fileKeys.set(it.blob, fileKey); } catch { fileKey = null; }
+    }
+    const { grossChecks, ...st } = it.stub;
+    stubs.push({ ...st, id: uid(), fileKey, fileName: it.name, fileKind: it.kind, page: it.page || null, size: it.blob.size, added: new Date().toISOString() });
+    n++;
+  }
+  saveStubs(stubs);
+  requestPersistence();
+  importState = null;
+  shiftsTab = 'pay';
+  scrollMem.shifts = 0;
+  location.replace('#/shifts');
+  toast(`Added ${n} paycheck${n === 1 ? '' : 's'}`);
+}
+
+// --- detail ---
+function renderStub(id) {
+  const st = stubs.find((s) => s.id === id);
+  if (!st) { shiftsTab = 'pay'; return go('#/shifts'); }
+  const c = stubCheck(st);
+  const kv = (rows) => rows.map(([k, v, cls = '']) => `<div class="kv ${cls}"><span>${k}</span><b>${v}</b></div>`).join('');
+  const s = STATUS[c.status];
+  const fmtV = (r, v) => (r.fmt === 'hrs' ? hrs(v) : usd(v));
+  const fmtD = (r) => (r.fmt === 'hrs' ? (r.diff > 0 ? '+' : r.diff < 0 ? '−' : '') + hrs(Math.abs(r.diff)).replace('—', '0h 00m') : (r.diff > 0 ? '+' : r.diff < 0 ? '−' : '') + usd(Math.abs(r.diff)));
+  const inPeriod = st.start && st.end ? sorted().filter((x) => x.date >= st.start && x.date <= st.end) : [];
+  const h = st.regHours + st.otHours;
+
+  view.innerHTML = `
+    ${header(st.payDate ? `Paid ${fmtDate(st.payDate)}` : 'Paycheck', `Pay period ${fmtRange(st.start, st.end)}${st.payDate ? ' · ' + st.payDate.slice(0, 4) : ''}`,
+      `<a class="icon-btn" href="#/stubedit/${st.id}" aria-label="Edit">${ICON.edit}</a>`)}
+    <section class="hero card">
+      <div class="hero-l">Net pay</div>
+      <div class="hero-v money" data-count="${st.net}">${usd(st.net)}</div>
+      <div class="hero-s">${[st.gross ? usd(st.gross) + ' gross' : '', st.taxes ? usd(st.taxes) + ' taxes' : '', h ? hrs(h) : ''].filter(Boolean).join(' · ')}</div>
+      ${s ? `<div class="pill ${c.status === 'ok' ? 'up' : 'down'}">${s[1]}</div>` : ''}
+    </section>
+
+    ${c.rows.length ? `<section class="card">
+      <div class="card-h"><h2>Check against your shifts</h2><span class="muted">${nShifts(c.n)}</span></div>
+      <div class="tbl cmp">
+        <div class="tr th"><span></span><span>Shifts</span><span>Paystub</span><span>Diff</span></div>
+        ${c.rows.map((r) => `<div class="tr"><span>${r.label}</span><span>${fmtV(r, r.mine)}</span><span>${fmtV(r, r.theirs)}</span><span class="${r.ok ? 'ok' : 'bad'}">${r.ok ? '✓' : fmtD(r)}</span></div>
+          ${r.note ? `<div class="tnote">${esc(r.note)}</div>` : ''}`).join('')}
+      </div>
+      ${c.missingHours ? `<p class="chk warn">The paystub has ${hrs(c.missingHours)} more than you logged. Log any missing shifts to check this paycheck properly.</p>` : ''}
+      ${c.status === 'off' ? `<p class="fine">${stubAdvice(c)}</p>` : ''}
+      ${c.status === 'ok' ? '<p class="fine">Hours, pay and tips line up with your receipts (within $1).</p>' : ''}
+    </section>` : `<section class="card"><h3>Check against your shifts</h3><p class="fine">${c.status === 'noperiod' ? 'Add the pay period (Edit) to compare this paycheck with your shifts.' : 'No shifts logged in this pay period, so there’s nothing to compare. It’s saved as a record.'}</p></section>`}
+
+    <section class="card">
+      <h3>Earnings</h3>
+      ${kv([
+        st.regPay || st.regHours ? [`Regular${st.regHours ? ` <em>${hrs(st.regHours)}${st.rate ? ' @ ' + usd(st.rate) : ''}</em>` : ''}`, usd(st.regPay)] : null,
+        st.otPay || st.otHours ? [`Overtime${st.otHours ? ` <em>${hrs(st.otHours)}</em>` : ''}`, usd(st.otPay)] : null,
+        st.cardTips ? ['Card tips', usd(st.cardTips)] : null,
+        st.grat ? ['Gratuity / service charge', usd(st.grat)] : null,
+        st.cashTips ? ['Cash tips <em>declared</em>', usd(st.cashTips)] : null,
+        st.otherPay ? ['Other pay', usd(st.otherPay)] : null,
+        ['Gross pay', usd(st.gross), 'strong'],
+        st.taxes ? ['Taxes', '−' + usd(st.taxes)] : null,
+        ['Net pay', usd(st.net), 'total'],
+      ].filter(Boolean))}
+    </section>
+    ${inPeriod.length ? `<section class="card"><h3>Shifts in this period</h3><div class="list">${inPeriod.map(shiftRow).join('')}</div></section>` : ''}
+    ${st.fileKey ? `<button class="btn ghost wide" data-orig>View original${st.page ? ` (page ${st.page})` : ''}</button>` : ''}
+    <button class="btn danger wide" data-del>Delete paycheck</button>
+  `;
+  view.onclick = (e) => {
+    if (e.target.closest('[data-orig]')) openStubFile(st);
+    if (e.target.closest('[data-del]')) deleteStub(st.id);
+  };
+}
+
+function stubAdvice(c) {
+  const tips = c.rows.find((r) => r.key === 'tips');
+  const wages = c.rows.find((r) => r.key === 'wages');
+  const hoursR = c.rows.find((r) => r.key === 'hours');
+  const out = [];
+  if (tips && !tips.ok) out.push(tips.diff < 0 ? `Tips on the paystub are ${usd(-tips.diff)} less than your receipts say you kept.` : `Tips on the paystub are ${usd(tips.diff)} more than your receipts. A shift may be missing, or a tip-out was smaller.`);
+  if (hoursR && !hoursR.ok && !c.missingHours) out.push(hoursR.diff < 0 ? 'You logged more hours than you were paid for. Check your clock-in and clock-out times.' : 'You were paid for more hours than you logged.');
+  else if (wages && !wages.ok) out.push(`Hourly pay differs by ${usd(Math.abs(wages.diff))}. Check your wage in Me, or overtime.`);
+  out.push('Worth a look with your manager if it doesn’t add up.');
+  return out.join(' ');
+}
+
+async function openStubFile(st) {
+  let b;
+  try { b = await getPhoto(st.fileKey); } catch {}
+  if (!b) return toast('Original file not found');
+  const v = document.createElement('div');
+  v.className = 'viewer doc';
+  v.innerHTML = `<button class="icon-btn" aria-label="Close">${ICON.x}</button><div class="pages"></div>`;
+  v.onclick = (e) => { if (e.target.closest('.icon-btn') || e.target === v) { v.remove(); v.querySelectorAll('img').forEach((i) => URL.revokeObjectURL(i.src)); } };
+  document.body.appendChild(v);
+  const pages = v.querySelector('.pages');
+  if (st.fileKind !== 'pdf') {
+    pages.innerHTML = `<img src="${URL.createObjectURL(b)}" alt="Paystub">`;
+    return;
+  }
+  pages.innerHTML = '<p class="muted center">Opening…</p>';
+  try {
+    const lib = await import('../vendor/pdfjs/pdf.min.mjs');
+    lib.GlobalWorkerOptions.workerSrc = new URL('../vendor/pdfjs/pdf.worker.min.mjs', import.meta.url).href;
+    const doc = await lib.getDocument({ data: new Uint8Array(await b.arrayBuffer()), isEvalSupported: false }).promise;
+    pages.innerHTML = '';
+    const nums = st.page ? [st.page] : Array.from({ length: doc.numPages }, (_, i) => i + 1);
+    for (const n of nums) {
+      const page = await doc.getPage(n);
+      const vp = page.getViewport({ scale: 2 });
+      const cv = document.createElement('canvas');
+      cv.width = vp.width; cv.height = vp.height;
+      await page.render({ canvasContext: cv.getContext('2d'), viewport: vp }).promise;
+      pages.appendChild(cv);
+    }
+  } catch { pages.innerHTML = '<p class="muted center">Couldn’t open this PDF</p>'; }
+}
+
+function deleteStub(id) {
+  const i = stubs.findIndex((s) => s.id === id);
+  if (i < 0) return;
+  const [st] = stubs.splice(i, 1);
+  saveStubs(stubs);
+  shiftsTab = 'pay';
+  location.replace('#/shifts');
+  toast('Paycheck deleted', {
+    action: 'Undo', ms: 6000,
+    run: () => { stubs.push(st); saveStubs(stubs); render(); },
+    done: async () => { if (st.fileKey && !stubs.some((s) => s.fileKey === st.fileKey)) { try { await delPhoto(st.fileKey); } catch {} } },
+  });
+}
+
+// --- edit / add by hand ---
+function renderStubEdit(id) {
+  const existing = id !== 'new' ? stubs.find((s) => s.id === id) : null;
+  if (id !== 'new' && !existing) return go('#/shifts');
+  const st = existing || { payDate: today(), start: '', end: '', regHours: 0, regPay: 0, rate: settings.wage, otHours: 0, otPay: 0, cardTips: 0, cashTips: 0, grat: 0, otherPay: 0, gross: 0, taxes: 0, net: 0 };
+  const date = (k, label) => `<label class="field"><span>${label}</span><input type="date" name="${k}" value="${st[k] || ''}"></label>`;
+  const hoursF = (k, label) => `<label class="field"><span>${label}</span><input name="${k}" inputmode="decimal" value="${st[k] || ''}" placeholder="0"></label>`;
+  view.innerHTML = `
+    ${header(existing ? 'Edit paycheck' : 'Add paycheck', 'Amounts from the paystub')}
+    <form id="stf" autocomplete="off">
+      <section class="card"><h3>Dates</h3>
+        ${date('payDate', 'Pay date')}
+        <div class="two">${date('start', 'Period start')}${date('end', 'Period end')}</div>
+      </section>
+      <section class="card"><h3>Hours &amp; wages</h3>
+        <div class="two">${hoursF('regHours', 'Regular hours')}${money('regPay', 'Regular pay', st.regPay)}</div>
+        <div class="two">${hoursF('otHours', 'Overtime hours')}${money('otPay', 'Overtime pay', st.otPay)}</div>
+      </section>
+      <section class="card"><h3>Tips</h3>
+        <div class="two">${money('cardTips', 'Card tips', st.cardTips)}${money('grat', 'Gratuity', st.grat)}</div>
+        <div class="two">${money('cashTips', 'Cash tips', st.cashTips, 'declared')}${money('otherPay', 'Other pay', st.otherPay)}</div>
+      </section>
+      <section class="card"><h3>Totals</h3>
+        <div class="two">${money('gross', 'Gross pay', st.gross)}${money('taxes', 'Taxes', st.taxes)}</div>
+        ${money('net', 'Net pay', st.net)}
+      </section>
+    </form>
+    <div class="savebar">
+      <button class="btn ghost" data-cancel>Cancel</button>
+      <button class="btn" data-save>${existing ? 'Save' : 'Add paycheck'}</button>
+    </div>`;
+  view.onclick = (e) => {
+    if (e.target.closest('[data-cancel]')) return history.back();
+    if (!e.target.closest('[data-save]')) return;
+    const fd = new FormData($('#stf'));
+    const next = { ...st };
+    for (const k of ['payDate', 'start', 'end']) next[k] = fd.get(k) || '';
+    for (const k of ['regHours', 'otHours']) next[k] = parseFloat(fd.get(k)) || 0;
+    for (const [k] of STUB_MONEY) next[k] = toCents(fd.get(k));
+    if (!next.gross) next.gross = next.regPay + next.otPay + next.cardTips + next.grat + next.otherPay + next.cashTips;
+    if (next.start && next.end && next.start > next.end) [next.start, next.end] = [next.end, next.start];
+    if (!next.net && !next.gross) return toast('Add at least the net pay');
+    if (existing) Object.assign(existing, next);
+    else { next.id = uid(); stubs.push(next); }
+    saveStubs(stubs);
+    toast(existing ? 'Saved' : 'Paycheck added');
+    location.replace('#/stub/' + (existing ? existing.id : next.id));
+  };
+}
+
+/** Home: latest paycheck that overlaps logged shifts. */
+function paycheckCard() {
+  const facts = shiftFacts();
+  const cut = addDays(today(), -60);
+  const st = sortedStubs().find((s) => s.payDate >= cut && ['ok', 'off', 'partial'].includes(stubCheck(s, facts).status));
+  if (!st) return '';
+  const c = stubCheck(st, facts);
+  const [cls, label] = STATUS[c.status];
+  const tips = c.rows.find((r) => r.key === 'tips');
+  const sub = c.status === 'ok' ? `${usd(st.net)} net · hours, pay and tips line up`
+    : c.status === 'partial' ? `${hrs(c.missingHours)} on the paystub you haven’t logged`
+    : tips && !tips.ok ? `Tips ${tips.diff < 0 ? 'short' : 'over'} by ${usd(Math.abs(tips.diff))}` : 'Tap to see what’s different';
+  return `<a class="card cta pc ${cls}" href="#/stub/${st.id}">
+    <div class="cta-i">${c.status === 'ok' ? '✓' : '!'}</div>
+    <div class="grow"><b>Paycheck ${st.payDate ? fmtShort(st.payDate) : ''}: ${label.replace('✓ ', '')}</b><span>${sub}</span></div>
+    <span class="chev">›</span></a>`;
+}
 
 // ---------- boot ----------
 document.addEventListener('click', (e) => {
