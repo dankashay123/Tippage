@@ -283,10 +283,37 @@ function renderEdit(id) {
   if (id && !existing) return go('#/shifts');
   draft = existing ? structuredClone(existing) : newShift();
   draftPhoto = undefined;
+  drawEdit(existing, null);
+}
 
+function scanCard(scan) {
+  if (scan?.busy) {
+    return `<section class="card scan" id="scan"><h3>Scanning receipt</h3>
+      <div class="goal-bar"><div id="scan-bar" style="width:0%"></div></div>
+      <div class="muted small" id="scan-lbl" style="margin-top:8px">Starting…</div></section>`;
+  }
+  let body = '';
+  if (scan?.error) body = `<div class="scan-res bad">${esc(scan.error)}</div>`;
+  else if (scan) {
+    const n = scan.filled.length;
+    body = n ? `<div class="scan-res">Filled ${n} field${n === 1 ? '' : 's'} <span class="muted">(outlined in gold)</span>.
+      ${scan.checks.map((c) => `<div class="chk ${c.ok ? 'ok' : 'bad'}">${c.ok ? '✓' : '!'} ${c.label}${c.ok ? '' : `: got ${usd(c.got)}, receipt says ${usd(c.expected)}. Check these`}</div>`).join('')}
+      ${scan.derived ? `<div class="chk warn">! ${esc(CATEGORIES.find((c) => c.key === scan.derived)?.label)} couldn't be read, so it was worked out from the total</div>` : ''}
+      ${!scan.filled.includes('nonCashTips') ? '<div class="chk warn">! Tips weren’t found. Add a photo of the “Tips &amp; Fees Earned” part</div>' : ''}
+      ${!scan.checks.length ? '<div class="chk warn">! No totals found to double-check against. Compare with your receipt</div>' : ''}
+      </div>` : `<div class="scan-res bad">Couldn't find any numbers. Try a flatter photo in good light that shows the whole receipt, or type them in.</div>`;
+  }
+  return `<section class="card scan" id="scan">
+    <label class="btn wide scan-btn">${ICON.camera} ${scan ? 'Scan again' : 'Scan receipt'}<input type="file" accept="image/*" multiple id="scan-in" hidden></label>
+    ${body || '<p class="fine center">Snap 1–2 photos of your Shift Review Summary (flat, good light) and the numbers fill in. Everything is read on your phone.</p>'}
+  </section>`;
+}
+
+function drawEdit(existing, scan) {
   view.innerHTML = `
     ${header(existing ? 'Edit shift' : 'Log shift', existing ? fmtDate(existing.date) : 'Copy straight off your receipt', `<button class="icon-btn" data-cancel aria-label="Cancel">${ICON.x}</button>`)}
     <form id="f" autocomplete="off">
+      ${scanCard(scan)}
       <section class="card">
         <h3>When & where</h3>
         <div class="two">
@@ -349,7 +376,9 @@ function renderEdit(id) {
 
   renderTipOutRows();
   refreshCalc();
-  if (existing?.hasPhoto) getPhoto(existing.id).then((b) => b && showPhoto(b));
+  if (draftPhoto) showPhoto(draftPhoto);
+  else if (draftPhoto === undefined && existing?.hasPhoto) getPhoto(existing.id).then((b) => b && showPhoto(b));
+  for (const name of scan?.filled || []) $(`[name="${name}"]`)?.closest('.field')?.classList.add('scanned');
 
   const f = $('#f');
   f.addEventListener('input', (e) => {
@@ -391,6 +420,40 @@ function renderEdit(id) {
     draftPhoto = await shrinkImage(file);
     showPhoto(draftPhoto);
   };
+  $('#scan-in').onchange = (e) => runScan(existing, [...e.target.files]);
+}
+
+async function runScan(existing, files) {
+  if (!files.length) return;
+  $('#scan').outerHTML = scanCard({ busy: true });
+  let mod;
+  try {
+    mod = await import('./scan.js');
+    const r = await mod.scanReceipts(files, {
+      defaultFeePct: draft.feePct || settings.feePct,
+      onProgress: (f, label) => {
+        const bar = $('#scan-bar'), lbl = $('#scan-lbl');
+        if (bar) bar.style.width = Math.round(f * 100) + '%';
+        if (lbl) lbl.textContent = label;
+      },
+    });
+    const v = r.result;
+    const filled = [];
+    const setF = (key, val, name = key) => { if (val != null) { draft[key] = val; filled.push(name); } };
+    if (v.date) setF('date', v.date);
+    if (v.start) { setF('start', v.start); setF('end', v.end); }
+    setF('guests', v.guests);
+    for (const [k, c] of Object.entries(v.sales || {})) { draft.sales[k] = c; filled.push('sales.' + k); }
+    setF('nonCashTips', v.nonCashTips);
+    setF('autoGrat', v.autoGrat);
+    if (v.cashTips) setF('cashTips', v.cashTips);
+    if (v.feePct != null && v.feePct > 0 && v.feePct <= 10) setF('feePct', v.feePct);
+    if ((draftPhoto === undefined && !existing?.hasPhoto) || draftPhoto === null) draftPhoto = await shrinkImage(files[0]);
+    drawEdit(existing, { filled, checks: r.checks, derived: v.derived });
+  } catch (err) {
+    console.error(err);
+    drawEdit(existing, { error: 'Scanning failed: ' + (err.message || err) + '. Check your connection the first time (the reader downloads once), or type the numbers in.' });
+  }
 }
 
 function showPhoto(blob) {

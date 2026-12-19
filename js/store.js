@@ -6,7 +6,7 @@ const K_SETTINGS = 'tippage.settings.v1';
 
 export const DEFAULT_SETTINGS = {
   name: '',
-  wage: 0,             // cents per hour
+  wage: 1713,          // cents per hour ($17.13)
   feePct: 3,           // card-tip processing withheld
   weekStart: 1,        // 0=Sun, 1=Mon (pay week Mon–Sun)
   weeklyGoal: 0,       // cents, net tips + wages

@@ -10,6 +10,7 @@ A personal tip and pay tracker for restaurant shifts. It installs on an iPhone f
 - **Home dashboard:** pay-week total, weekly goal, change versus last week, month and year totals, an 8-week chart, and a rough No Tax on Tips estimate.
 - **Shifts:** a month calendar with daily totals and a list grouped by pay week.
 - **Insights:** averages by day of week, section, and shift type, where your tip-outs go, and your best shift.
+- **Scan receipt:** take one or two photos of the Shift Review Summary and the form fills itself in. Text recognition runs on your phone (Tesseract.js, included in `vendor/`). The app then checks its reading against the receipt's own totals, sales against Total net sales and tips against Total tips & fees, and outlines every field it filled so you can check it.
 - **Receipt photos, notes, and duplicate shift.**
 - **Data:** CSV export, JSON backup and restore.
 
@@ -22,4 +23,4 @@ Data lives in the browser storage for that home-screen app. Use **Me → Back up
 
 ## Develop
 No build step. Serve the folder with `python3 -m http.server` and open `localhost:8000`.
-Run the money-math tests with `node tests/calc.test.mjs`. They check against a real receipt.
+Tests: `node tests/calc.test.mjs` (money math, checked against a real receipt) and `node tests/receipt.test.mjs` (receipt reading).

@@ -204,6 +204,15 @@ body:has(.savebar) .tabbar { display: none; }
 .tab-add { width: 52px; height: 52px; border-radius: 50%; background: var(--accent); color: var(--accent-ink); display: grid; place-items: center; box-shadow: 0 6px 20px rgba(62,224,143,.3); margin-top: -18px; }
 .tab-add svg { width: 26px; height: 26px; stroke-width: 2.6; }
 
+/* receipt scanning */
+.scan-btn { margin-top: 0; }
+.scan-res { margin-top: 12px; font-size: 15px; }
+.scan-res.bad { color: var(--warn); }
+.chk { margin-top: 6px; font-size: 14px; font-weight: 600; }
+.chk.ok { color: var(--accent); } .chk.bad { color: var(--danger); } .chk.warn { color: var(--gold); }
+.field.scanned input, .field.scanned .money-in { border-color: var(--gold); }
+.field.scanned .money-in input { border-color: transparent; }
+
 #toast { position: fixed; left: 50%; top: calc(var(--safe-t) + 12px); transform: translate(-50%, -30px); opacity: 0; transition: .25s; z-index: 50;
   background: var(--text); color: var(--bg); padding: 10px 18px; border-radius: 99px; font-weight: 650; font-size: 15px; pointer-events: none; }
 #toast.show { opacity: 1; transform: translate(-50%, 0); }
