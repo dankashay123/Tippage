@@ -1,5 +1,5 @@
 // Offline support: serve the app shell from cache, refresh it in the background.
-const CACHE = 'tippage-v10';
+const CACHE = 'tippage-v11';
 const SHELL = ['./', 'index.html', 'js/app.js', 'js/calc.js', 'js/store.js', 'js/scan.js', 'js/receipt-parse.js', 'js/paystub-parse.js', 'js/import.js', 'js/payroll.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-64.png', 'icons/logo.jpg', 'fonts/instrument-sans.woff2'];
 
 self.addEventListener('install', (e) => {

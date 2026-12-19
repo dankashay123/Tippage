@@ -51,12 +51,12 @@ const RULES = [
   ['d.ss', /soc\W*sec|social\s*sec|oasdi/],
   ['d.mc', /\bm\w?\s*care\b|medicare/],
   ['d.fed', /\bfed\w*\s*(inc\w*\s*)?(tax|w\W?h|with)|federal\s*income|\bfit\b/],
-  ['d.li', /\bl\s*&\s*i\b|\blli\b|\bl\s*and\s*i\b|labor\s*(&|and)\s*ind/],
+  ['d.li', /\bl\s*&\s*[it1l]\b|\blli\b|\bl\s*and\s*i\b|labor\s*(&|and)\s*ind/],
   ['d.pfml', /pfml|paid\s*family|\bfmli\b/],
   ['d.cares', /cares|\bltc\b|long.?term\s*care/],
   ['cashTips', /cash\s*tips?|declared|tips?\s*(reported|declared)|reported\s*tips|tips?\s*cash/],
   ['grat', /gratuit|serv\w*\s*(charge|chg|fee)|servfee|^\W*serv[^e\s]\w*$|auto.?grat|\bsvc\b/],
-  ['cardTips', /\b[co0]c\s*t[il1]ps?\b|(credit|card|cc|charged?|non.?cash|paid|payroll|tip\s*share|pooled?)\s*tips?|^\W*tips?\b|tips?\s*(paid|owed|credit|payout)/],
+  ['cardTips', /\b[co0]c\W{0,2}t[il1]ps?\b|(credit|card|cc|charged?|non.?cash|paid|payroll|tip\s*share|pooled?)\s*tips?|^\W*tips?\b|tips?\s*(paid|owed|credit|payout)/],
   ['ot', /^\W*(overtime|o\/?t\b|ot\s*(pay|hours|earn))|double\s*time/],
   ['reg', /^\W*(regular|reg\b|hourly|base\s*pay|straight|wages?\b|salary)/],
   ['gross', /gross|total\s*earnings/],
@@ -109,19 +109,20 @@ function splitLine(line) {
   return { label: (i < 0 ? s : s.slice(0, i)).trim(), nums: numbersOf(line) };
 }
 
-const NUM_TOKEN = /^[-(*$]*\d[\d,]*(\.\d+)?\)?%?$/;
+const NUM_TOKEN = /^[-(*$%xX]*\d[\d,]*(\.\d+)?\)?%?$/;
 /** Cut a row into [{label, nums}] runs: words followed by the numbers after them. */
 function segmentsOf(line) {
   const toks = stripDates(line).split(/\s+/).filter(Boolean);
   const segs = [];
   let cur = null;
   for (const t of toks) {
-    const isNum = NUM_TOKEN.test(t);
-    if (!cur || (!isNum && cur.nums.length)) segs.push(cur = { words: [], nums: [] });
-    if (isNum) cur.nums.push(...numbersOf(t));
+    const isNum = NUM_TOKEN.test(t.replace(/(?<=\d)[%xX*]+(?=[\d.])/g, ''));
+    if (!cur || (!isNum && cur.nums.length)) segs.push(cur = { words: [], nums: [], star: false });
+    if (isNum) { cur.nums.push(...numbersOf(t.replace(/[*%xX]+/g, ''))); if (t.startsWith('*')) cur.star = true; }
     else cur.words.push(t);
   }
-  return segs.map((x) => ({ label: x.words.join(' ').replace(/[*:|]+$/, '').trim(), nums: x.nums }));
+  // "**12.55  ***214.98" = the subtotal of the hourly lines
+  return segs.map((x) => ({ label: x.words.join(' ').replace(/[*:|]+$/, '').trim(), nums: x.nums, star: x.star || /^\W*\*{3,}/.test(x.words.join('')) }));
 }
 
 /**
@@ -129,7 +130,10 @@ function segmentsOf(line) {
  * Returns { stub, found:Set, warnings:[] } with cents for money and hours as numbers.
  */
 export function parsePaystub(text) {
-  const lines = (Array.isArray(text) ? text : String(text).split(/\r?\n/)).map((l) => l.replace(/\t/g, '  ').replace(/[ \u00a0]{3,}/g, '  ').trim()).filter(Boolean);
+  const lines = (Array.isArray(text) ? text : String(text).split(/\r?\n/)).map((l) => l.replace(/\t/g, '  ').replace(/[ \u00a0]{3,}/g, '  ')
+    .replace(/(\d)\s?[:;]\s?(\d{2})(?![\d/])/g, '$1.$2') // OCR "2:12" → 2.12
+    .replace(/(\d)[.,]{2}(\d)/g, '$1.$2') // "15.,57"
+    .trim()).filter(Boolean);
   const stub = {
     payDate: '', start: '', end: '',
     regHours: 0, regPay: 0, rate: 0, otHours: 0, otPay: 0,
@@ -139,6 +143,8 @@ export function parsePaystub(text) {
   };
   const found = new Set();
   const warnings = [];
+  const tipLines = []; // earnings without hours: [{k, v, maybeYtd}]
+  let sub = null;      // hourly subtotal row
   const add = (k, v) => { stub[k] += v; found.add(k); };
 
   // --- dates ---
@@ -163,6 +169,12 @@ export function parsePaystub(text) {
     }
   });
   if (!stub.payDate && allDates.length) stub.payDate = [...allDates].sort().pop();
+  if (stub.start && stub.end && stub.start >= stub.end) stub.start = '';
+  if (stub.end && !stub.start) {
+    // "PERIOD BEG:" with its date printed elsewhere: closest date within a month before the end
+    const before = [...new Set(allDates)].filter((d) => d < stub.end && d !== stub.payDate && (Date.parse(stub.end) - Date.parse(d)) / 864e5 <= 31).sort();
+    if (before.length) stub.start = before[before.length - 1];
+  }
   if (!stub.start || !stub.end) {
     // Labels unreadable (blurry photo): latest date is payday, the two before it the period.
     const u = [...new Set(allDates)].sort().filter((d) => d <= stub.payDate);
@@ -201,6 +213,7 @@ export function parsePaystub(text) {
     const segs = segmentsOf(line);
     segs.forEach((seg, si) => {
       let { label, nums } = seg;
+      if (seg.star && nums.length >= 2) { if (!sub) sub = nums; return; }
       if (!label) return;
       let k = classify(label);
       if (k === 'skip') return;
@@ -211,7 +224,8 @@ export function parsePaystub(text) {
       }
       if (!k) {
         // A job title with its own rate: "BARTEND 17.13  5.75  98.50"
-        const e = nums.length >= 3 ? earningOf(nums) : null;
+        const dec = nums.filter((n) => n.dec); // real pay lines print cents: "17.13 5.75 98.50"
+        const e = dec.length >= 3 ? earningOf(dec) : null;
         if (e && e.rate >= 2 && e.rate <= 100 && e.hours > 0 && e.hours <= 120) k = 'reg';
         else return;
       }
@@ -235,10 +249,26 @@ export function parsePaystub(text) {
       if (['gross', 'net', 'taxes'].includes(k) && found.has(k)) return; // first one is "current"
       const money = nums.find((n) => n.dec) || nums[0];
       if (k === 'taxes' || k === 'net' || k === 'gross') { stub[k] = Math.abs(cents(money.v)); found.add(k); return; }
-      const e = earningOf(nums);
-      if (e) add(k, cents(e.amount));
+      // One number alone may be year-to-date only (nothing this period): decided below.
+      const money2 = nums.filter((n) => n.dec);
+      if (money2.length) tipLines.push({ k, v: cents(money2[0].v), maybeYtd: money2.length === 1 });
     });
   });
+  for (const t of tipLines) add(t.k, t.v);
+  if (sub) {
+    // subtotal row: hours then wages (then YTD). Wages should be about hours × rate.
+    const h = sub.find((n) => n.dec && n.v > 0 && n.v <= 120);
+    const after = h ? sub.slice(sub.indexOf(h) + 1).filter((n) => n.dec) : sub.filter((n) => n.dec);
+    const rate = stub.rate / 100;
+    // Without hours × rate to confirm it, only trust the subtotal when no pay lines were read.
+    const w = (rate && h && after.find((n) => Math.abs(n.v - h.v * rate) <= Math.max(1, n.v * 0.03))) || (!stub.regPay && !stub.otPay ? after[0] : null);
+    sub = w ? { hours: h && (!rate || Math.abs(w.v - h.v * rate) <= Math.max(1, w.v * 0.03)) ? h.v : 0, wages: cents(w.v) } : null;
+  }
+  if (sub && Math.abs(stub.regPay + stub.otPay - sub.wages) > 1) {
+    stub.regPay = sub.wages - stub.otPay;
+    if (sub.hours) stub.regHours = Math.round((sub.hours - stub.otHours) * 100) / 100;
+    found.add('regPay');
+  }
 
   // Unlabeled totals row at the bottom ("1231.98   6665.80   247.95"): gross, YTD, deductions.
   const earnedNow = stub.regPay + stub.otPay + stub.cardTips + stub.grat + stub.otherPay;
@@ -253,6 +283,33 @@ export function parsePaystub(text) {
     if (!found.has('gross')) { stub.gross = g; found.add('gross'); }
     const d = stub.net && vals.find((v) => Math.abs(stub.gross - v - stub.net) <= 1);
     if (d && !found.has('taxes')) { stub.taxes = d; found.add('taxes'); }
+  }
+
+  // Earnings must add up to gross: lines whose only number is year-to-date count as zero.
+  const sumNow = () => stub.regPay + stub.otPay + stub.cardTips + stub.grat + stub.otherPay + stub.cashTips;
+  const amb = tipLines.filter((t) => t.maybeYtd);
+  if (stub.gross && amb.length && amb.length <= 8 && Math.abs(sumNow() - stub.gross) > 1) {
+    let best = null;
+    for (let mask = 1; mask < 1 << amb.length; mask++) {
+      const drop = amb.filter((_, i) => mask & (1 << i));
+      const total = sumNow() - drop.reduce((a, t) => a + t.v, 0);
+      if (Math.abs(total - stub.gross) <= 1 && (!best || drop.length < best.length)) best = drop;
+    }
+    if (best) for (const t of best) stub[t.k] -= t.v;
+  }
+
+  // Deductions must add up to gross − net. Drop impossible readings; derive a single missing one.
+  if (stub.gross && stub.net && Object.keys(stub.ded).length) {
+    const total = stub.gross - stub.net;
+    for (const [k, v] of Object.entries(stub.ded)) if (v > total) delete stub.ded[k];
+    const sum = Object.values(stub.ded).reduce((a, b) => a + b, 0);
+    if (Math.abs(sum - total) > 1) {
+      const wa = ['li', 'cares', 'pfml'].some((k) => k in stub.ded);
+      const expected = ['ss', 'mc', 'fed', ...(wa ? ['li', 'cares', 'pfml'] : [])];
+      const missing = expected.filter((k) => !(k in stub.ded));
+      if (missing.length === 1 && total - sum > 0) stub.ded[missing[0]] = total - sum;
+      else stub.dedUnsure = true;
+    }
   }
 
   // "Total hours" when regular hours weren't on the earning line

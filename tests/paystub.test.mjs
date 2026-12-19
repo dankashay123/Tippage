@@ -191,4 +191,44 @@ PEL-ACCRUED          0.37
   assert.equal(stub.net, 81141);
 });
 
+t('OCR quirks: YTD-only lines, start date on another line, 2:12, check number, CC: TIPS', () => {
+  const ocr = `PERIOD BEG:
+ANYTOWN WA 98000      100 Main Street      PERIODEND: 11/29/26      DD   0 0 2 0 1 4 8 4
+11/23/26
+CHECK DATE: 12/08/26     NET PAY         469.38
+BARTEND 17.13          5.00             85.65                     WA PFML                   1.20             16.24
+SERVER 17.13           6.00            102.78                     WA CARES                   0.86             11.66
+L&T                      1:50            11.74
+Kokko kK kkk kk        *%11.00         *%%188.43        *%1474.72     SOC-SEC                  37.18           274.08
+SERVFEE                                             536.20     MCARE                    8.70            64.10
+CC: TIPS                               411.25           2409.82     FED TAX                   80.86            398.02
+                    599.68     4000.00                     130.30`;
+  const { stub, warnings } = parsePaystub(ocr);
+  assert.equal(stub.start, '2026-11-23');
+  assert.equal(stub.end, '2026-11-29');
+  assert.equal(stub.payDate, '2026-12-08');
+  assert.equal(stub.regHours, 11);
+  assert.equal(stub.regPay, 18843);
+  assert.equal(stub.grat, 0); // 536.20 was year-to-date only
+  assert.equal(stub.cardTips, 41125);
+  assert.equal(stub.gross, 59968);
+  assert.equal(stub.net, 46938);
+  assert.deepEqual(stub.ded, { pfml: 120, cares: 86, li: 150, ss: 3718, mc: 870, fed: 8086 });
+  assert.deepEqual(warnings, []);
+});
+
+t('an unreadable deduction is derived from gross − net', () => {
+  const { stub } = parsePaystub(`CHECK DATE: 12/08/26  NET PAY 469.38
+PERIOD BEG: 11/23/26  PERIOD END: 11/29/26
+SERVER 17.13  11.00  188.43   WA PFML 1.20 16.24
+CC TIPS   411.25  2409.82     WA CARES 0.86 11.66
+                              L&I 1.50 11.74
+                              SOC-SEC 37I8 274.08
+                              MCARE 8.70 64.10
+                              FED TAX 80.86 398.02
+      599.68   4000.00        130.30`);
+  assert.equal(stub.ded.ss, 3718);
+  assert.ok(!stub.dedUnsure);
+});
+
 console.log(`\n${n} passed`);

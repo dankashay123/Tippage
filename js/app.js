@@ -1275,6 +1275,8 @@ function renderPaychecks() {
 }
 
 // --- import ---
+const STUB_KEYS = ['start', 'end', 'regHours', 'regPay', 'otHours', 'otPay', 'cardTips', 'cashTips', 'grat', 'otherPay', 'gross', 'taxes', 'net'];
+const stubDiffers = (a, b) => STUB_KEYS.some((k) => (a[k] || 0) !== (b[k] || 0)) || JSON.stringify(a.ded || {}) !== JSON.stringify(b.ded || {});
 let importState = null; // { busy, done, total, name, items }
 async function startImport(files) {
   if (!files.length) return;
@@ -1296,9 +1298,12 @@ async function startImport(files) {
     importState.items = out.map((r) => {
       const st = r.stub;
       const ok = st && (st.net || st.gross);
-      const dup = ok && (stubs.some((x) => sameStub(x, st)) || seen.some((x) => sameStub(x, st)));
+      const saved = ok && stubs.find((x) => sameStub(x, st));
+      // Re-importing a paycheck that was read differently before: offer to update it.
+      const upd = saved && stubDiffers(saved, st) ? saved.id : null;
+      const dup = ok && !upd && (!!saved || seen.some((x) => sameStub(x, st)));
       if (ok) seen.push(st);
-      return { key: uid(), name: r.name, page: r.page, blob: r.blob, kind: r.kind, stub: st, warnings: r.warnings || [], dup, include: !!ok && !dup };
+      return { key: uid(), name: r.name, page: r.page, blob: r.blob, kind: r.kind, stub: st, warnings: r.warnings || [], dup, upd, include: !!ok && !dup };
     }).sort((a, b) => (b.stub?.payDate || '').localeCompare(a.stub?.payDate || ''));
   } catch (e) {
     importState.items = [];
@@ -1319,6 +1324,7 @@ function renderImport() {
   const items = importState.items;
   const nNew = items.filter((i) => i.include).length;
   const nDup = items.filter((i) => i.dup).length;
+  const nUpd = items.filter((i) => i.upd && i.include).length;
   const nBad = items.filter((i) => !i.stub || !(i.stub.net || i.stub.gross)).length;
   const field = (i, k, label, type = 'money') => type === 'date'
     ? `<label class="field"><span>${label}</span><input type="date" data-i="${i}" data-k="${k}" value="${items[i].stub?.[k] || ''}"></label>`
@@ -1329,7 +1335,8 @@ function renderImport() {
   view.innerHTML = `
     ${header('Review', `${items.length} file${items.length === 1 ? '' : 's'} read`)}
     <section class="card">
-      <div class="chk ok">${nNew} new paycheck${nNew === 1 ? '' : 's'} ready</div>
+      <div class="chk ok">${nNew - nUpd} new paycheck${nNew - nUpd === 1 ? '' : 's'} ready</div>
+      ${nUpd ? `<div class="chk ok">${nUpd} saved paycheck${nUpd === 1 ? '' : 's'} will be corrected</div>` : ''}
       ${nDup ? `<div class="chk warn">${nDup} already in Tippage, skipped</div>` : ''}
       ${nBad ? `<div class="chk bad">${nBad} couldn’t be read. Fill it in or leave it out</div>` : ''}
       <p class="fine">Tap a paycheck to fix anything that looks wrong.</p>
@@ -1344,6 +1351,7 @@ function renderImport() {
           <div class="right"><div class="t money">${st.net ? usd(st.net) : '—'}</div><div class="m">${fmtRange(st.start, st.end)}</div></div>
         </div>
         ${it.dup ? '<div class="chk warn">Already imported</div>' : ''}
+        ${it.upd ? '<div class="chk ok">Already saved, but read differently before. This updates it.</div>' : ''}
         ${it.warnings.map((w) => `<div class="chk ${it.stub ? 'warn' : 'bad'}">${esc(w)}</div>`).join('')}
         <details><summary>Details</summary>
           <div class="two">${field(i, 'payDate', 'Pay date', 'date')}<span></span></div>
@@ -1359,7 +1367,7 @@ function renderImport() {
     }).join('')}
     <div class="savebar">
       <button class="btn ghost" data-cancel>Cancel</button>
-      <button class="btn" data-commit ${nNew ? '' : 'disabled'}>Add ${nNew} paycheck${nNew === 1 ? '' : 's'}</button>
+      <button class="btn" data-commit ${nNew ? '' : 'disabled'}>${nUpd ? 'Save' : 'Add'} ${nNew} paycheck${nNew === 1 ? '' : 's'}</button>
     </div>`;
 
   view.onchange = (e) => {
@@ -1390,18 +1398,22 @@ async function commitImport() {
   const pick = importState.items.filter((i) => i.include && i.stub);
   const fileKeys = new Map(); // one stored copy per file, even if a PDF held several stubs
   let n = 0;
+  const touched = [];
   for (const it of pick) {
+    const { grossChecks: _g, ...fields } = it.stub;
+    const saved = it.upd && stubs.find((x) => x.id === it.upd);
+    if (saved) { Object.assign(saved, fields); touched.push(saved); n++; continue; }
     let fileKey = fileKeys.get(it.blob);
     if (!fileKey) {
       fileKey = 'stub:' + uid();
       try { await putPhoto(fileKey, it.blob); fileKeys.set(it.blob, fileKey); } catch { fileKey = null; }
     }
     const { grossChecks, ...st } = it.stub;
-    stubs.push({ ...st, id: uid(), fileKey, fileName: it.name, fileKind: it.kind, page: it.page || null, size: it.blob.size, added: new Date().toISOString() });
+    touched.push(stubs[stubs.push({ ...st, id: uid(), fileKey, fileName: it.name, fileKind: it.kind, page: it.page || null, size: it.blob.size, added: new Date().toISOString() }) - 1]);
     n++;
   }
   saveStubs(stubs);
-  const nb = applyBuyouts(stubs.slice(-n));
+  const nb = applyBuyouts(touched);
   requestPersistence();
   importState = null;
   shiftsTab = 'pay';

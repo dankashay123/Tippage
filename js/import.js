@@ -115,6 +115,18 @@ export async function readPaystubs(files, { onProgress = () => {} } = {}) {
       out.push({ ...f, stub: null, warnings: [`Couldn't read this file (${e.message || e})`], text: '' });
     }
   }
+  // A start date that couldn't be read: use the period length the other stubs show.
+  const lens = out.filter((r) => r.stub?.start && r.stub?.end).map((r) => Math.round((Date.parse(r.stub.end) - Date.parse(r.stub.start)) / 864e5));
+  if (lens.length) {
+    const count = {};
+    for (const l of lens) count[l] = (count[l] || 0) + 1;
+    const len = Number(Object.entries(count).sort((a, b) => b[1] - a[1])[0][0]);
+    for (const r of out) if (r.stub?.end && !r.stub.start) {
+      const d = new Date(Date.parse(r.stub.end) - len * 864e5);
+      r.stub.start = d.toISOString().slice(0, 10);
+      r.warnings = r.warnings.filter((w) => !/pay period/.test(w));
+    }
+  }
   onProgress({ phase: 'done', done: list.length, total: list.length });
   return out;
 }
